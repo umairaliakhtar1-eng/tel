@@ -10,7 +10,9 @@ export default function TelegramUserPanel() {
   const [code, setCode] = useState('');
   const [password, setPassword] = useState('');
   const [activeId, setActiveId] = useState(null);
-  const [phase, setPhase] = useState('idle'); // idle|code_sent|password_needed
+  const [loginMode, setLoginMode] = useState('qr'); // qr|otp
+  const [phase, setPhase] = useState('idle'); // idle|connecting|qr_waiting|code_sent|password_needed
+  const [qrUrl, setQrUrl] = useState('');
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState(null);
   const [resendAt, setResendAt] = useState(0);
@@ -29,16 +31,27 @@ export default function TelegramUserPanel() {
       const r = await api.tgUserAccounts();
       const list = r.accounts || [];
       setAccounts(list);
-      // If a login is already waiting for OTP/2FA on the server (e.g. after a
-      // refresh or server restart), resume that flow instead of sending a new code.
-      const pending = list.find((a) => a.needs_code || a.needs_password);
+      // If a login is already waiting for QR/OTP/2FA on the server (e.g. after a
+      // refresh or server restart), resume that flow instead of starting a new one.
+      const pending = list.find((a) => a.needs_qr || a.needs_code || a.needs_password);
       if (pending) {
         setActiveId((prev) =>
-          prev && list.some((a) => a.id === prev && (a.needs_code || a.needs_password))
+          prev && list.some((a) => a.id === prev && (a.needs_qr || a.needs_code || a.needs_password))
             ? prev
             : pending.id
         );
-        setPhase((p) => (p === 'idle' ? (pending.needs_password ? 'password_needed' : 'code_sent') : p));
+        if (pending.needs_qr) setLoginMode('qr');
+        setPhase((p) =>
+          p === 'idle' || p === 'connecting'
+            ? pending.needs_password
+              ? 'password_needed'
+              : pending.needs_qr
+                ? 'qr_waiting'
+                : 'code_sent'
+            : p
+        );
+      } else {
+        setPhase((p) => (p === 'qr_waiting' || p === 'connecting' ? 'idle' : p));
       }
     } catch {
       // Ignore - backend will return an error for non-owner users.
@@ -52,6 +65,14 @@ export default function TelegramUserPanel() {
       .then((r) => setEnvApiConfigured(!!r.env_api_configured))
       .catch(() => {});
   }, [load]);
+
+  // Poll while waiting for a QR scan so token refreshes and login completion
+  // show up automatically.
+  useEffect(() => {
+    if (phase !== 'qr_waiting' && phase !== 'connecting') return;
+    const t = setInterval(load, 2500);
+    return () => clearInterval(t);
+  }, [phase, load]);
 
   async function startLogin(e) {
     e.preventDefault();
@@ -70,6 +91,45 @@ export default function TelegramUserPanel() {
       setResendAt(Date.now() + 60000);
       setCode('');
       setPassword('');
+      await load();
+    } catch (err) {
+      setMsg({ ok: false, text: err.message });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function startQr(e) {
+    e.preventDefault();
+    setBusy(true);
+    setMsg(null);
+    try {
+      const r = await api.tgUserQrStart({
+        name: name.trim() || undefined,
+        api_id: apiId.trim() || undefined,
+        api_hash: apiHash.trim() || undefined,
+      });
+      setActiveId(r.id);
+      setQrUrl(r.qr_data_url || '');
+      setPhase('qr_waiting');
+      setMsg({ ok: true, text: r.message || 'QR scan karein.' });
+      await load();
+    } catch (err) {
+      setMsg({ ok: false, text: err.message });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function cancelQr() {
+    if (!activeId) return;
+    setBusy(true);
+    setMsg(null);
+    try {
+      await api.tgUserQrCancel({ id: activeId });
+      setPhase('idle');
+      setQrUrl('');
+      setMsg({ ok: true, text: 'QR login cancel ho gaya.' });
       await load();
     } catch (err) {
       setMsg({ ok: false, text: err.message });
@@ -111,13 +171,18 @@ export default function TelegramUserPanel() {
     setBusy(true);
     setMsg(null);
     try {
-      await api.tgUserConfirmPassword({ id: activeId, password });
-      setPhase('idle');
-      setCode('');
+      const r = await api.tgUserConfirmPassword({ id: activeId, password });
       setPassword('');
-      setPhone('');
-      setName('');
-      setMsg({ ok: true, text: 'Telegram account login ho gaya (2FA).' });
+      if (r?.phase === 'connecting') {
+        setPhase('connecting');
+        setMsg({ ok: true, text: r.message || '2FA password check ho raha hai...' });
+      } else {
+        setPhase('idle');
+        setCode('');
+        setPhone('');
+        setName('');
+        setMsg({ ok: true, text: 'Telegram account login ho gaya (2FA).' });
+      }
       await load();
     } catch (err) {
       setMsg({ ok: false, text: err.message });
@@ -170,13 +235,16 @@ export default function TelegramUserPanel() {
     }
   }
 
+  const activeAccount = accounts.find((a) => a.id === activeId);
+  const displayedQr = qrUrl || activeAccount?.qr_data_url;
+
   return (
     <div className="mt-6 rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
       <div className="flex items-start justify-between gap-4">
         <div>
-          <h2 className="text-base font-semibold text-slate-800">Telegram Personal Accounts (OTP Login)</h2>
+          <h2 className="text-base font-semibold text-slate-800">Telegram Personal Accounts (QR / OTP Login)</h2>
           <p className="mt-1 text-xs text-slate-500">
-            Personal Telegram account login karein (phone + OTP). Multiple accounts add ho sakte hain.
+            QR scan karein ya phone + OTP se personal Telegram account login karein. Multiple accounts add ho sakte hain.
             Sab chats aik hi Inbox me aayengi aur har chat par account name show hoga.
           </p>
         </div>
@@ -198,7 +266,28 @@ export default function TelegramUserPanel() {
         </div>
       )}
 
-      <form onSubmit={startLogin} className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2">
+      <div className="mt-4 inline-flex rounded-lg border border-slate-200 bg-slate-50 p-1">
+        {[
+          ['qr', 'QR Scan Login'],
+          ['otp', 'Phone + OTP Login'],
+        ].map(([mode, label]) => (
+          <button
+            key={mode}
+            type="button"
+            onClick={() => setLoginMode(mode)}
+            className={`rounded-md px-3 py-1.5 text-xs font-semibold ${
+              loginMode === mode ? 'bg-white text-slate-800 shadow-sm' : 'text-slate-500 hover:text-slate-700'
+            }`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      <form
+        onSubmit={loginMode === 'qr' ? startQr : startLogin}
+        className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-2"
+      >
         <label className="block">
           <span className="mb-1 block text-xs font-medium text-slate-600">Account name (optional)</span>
           <input
@@ -208,16 +297,18 @@ export default function TelegramUserPanel() {
             placeholder="My Telegram"
           />
         </label>
-        <label className="block">
-          <span className="mb-1 block text-xs font-medium text-slate-600">Phone number (with country code)</span>
-          <input
-            className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
-            value={phone}
-            onChange={(e) => setPhone(e.target.value)}
-            placeholder="+923001234567"
-            required
-          />
-        </label>
+        {loginMode === 'otp' && (
+          <label className="block">
+            <span className="mb-1 block text-xs font-medium text-slate-600">Phone number (with country code)</span>
+            <input
+              className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
+              value={phone}
+              onChange={(e) => setPhone(e.target.value)}
+              placeholder="+923001234567"
+              required
+            />
+          </label>
+        )}
         <label className="block">
           <span className="mb-1 block text-xs font-medium text-slate-600">API ID (my.telegram.org)</span>
           <input
@@ -241,15 +332,43 @@ export default function TelegramUserPanel() {
             disabled={busy}
             className="rounded-lg bg-gradient-to-br from-brand to-lemon px-4 py-2 text-sm font-semibold text-white disabled:opacity-50"
           >
-            {busy ? 'Please wait...' : 'Send OTP'}
+            {busy ? 'Please wait...' : loginMode === 'qr' ? 'Generate QR Code' : 'Send OTP'}
           </button>
           <span className="text-xs text-slate-500">
             {envApiConfigured
-              ? 'Server par TELEGRAM_API_ID / TELEGRAM_API_HASH configured hai — ye fields khali chhor kar Send OTP dabayein.'
+              ? 'Server par TELEGRAM_API_ID / TELEGRAM_API_HASH configured hai — ye fields khali chhor kar login karein.'
               : 'API ID/Hash yahan dal dein (my.telegram.org → API Development Tools), ya server env me TELEGRAM_API_ID / TELEGRAM_API_HASH set karein.'}
           </span>
         </div>
       </form>
+
+      {phase === 'qr_waiting' && (
+        <div className="mt-4 flex flex-col items-center gap-2 rounded-xl border border-dashed border-slate-200 bg-slate-50 p-4">
+          {displayedQr ? (
+            <img
+              src={displayedQr}
+              alt="Telegram login QR code"
+              className="h-64 w-64 rounded-lg bg-white p-2 shadow-sm"
+            />
+          ) : (
+            <div className="flex h-64 w-64 items-center justify-center rounded-lg bg-white text-sm text-slate-400">
+              Generating QR...
+            </div>
+          )}
+          <p className="text-center text-xs text-slate-500">
+            Telegram app me <b>Settings → Devices → Scan QR / Link a device</b> khol kar ye QR scan karein.
+            QR automatic refresh hota hai; scan hone par account khud connected ho jayega.
+          </p>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={cancelQr}
+            className="rounded border border-slate-300 px-3 py-1 text-xs text-slate-600 hover:bg-white disabled:opacity-50"
+          >
+            Cancel QR Login
+          </button>
+        </div>
+      )}
 
       {phase === 'code_sent' && (
         <form onSubmit={confirmCode} className="mt-4 rounded-lg border border-amber-200 bg-amber-50 p-3">
@@ -330,18 +449,20 @@ export default function TelegramUserPanel() {
                     className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${
                       a.connected
                         ? 'bg-emerald-100 text-emerald-700'
-                        : a.needs_code || a.needs_password
+                        : a.needs_code || a.needs_password || a.needs_qr
                           ? 'bg-amber-100 text-amber-700'
                           : 'bg-slate-100 text-slate-600'
                     }`}
                   >
                     {a.connected
                       ? 'Connected'
-                      : a.needs_code
-                        ? 'OTP needed'
-                        : a.needs_password
-                          ? '2FA needed'
-                          : a.phase || 'Disconnected'}
+                      : a.needs_qr
+                        ? 'QR waiting'
+                        : a.needs_code
+                          ? 'OTP needed'
+                          : a.needs_password
+                            ? '2FA needed'
+                            : a.phase || 'Disconnected'}
                   </span>
                 </div>
                 <div className="text-xs text-slate-500">

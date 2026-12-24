@@ -1,6 +1,7 @@
 const { TelegramClient, Api } = require('telegram');
 const { StringSession } = require('telegram/sessions');
 const { NewMessage } = require('telegram/events');
+const QRCode = require('qrcode');
 const config = require('../config');
 const db = require('../db');
 const dbSnapshot = require('./db-snapshot');
@@ -115,14 +116,31 @@ function getSessionState(id) {
       client: null,
       pending: pending || null,
       handlerAdded: false,
+      qr: null,
+      qrToken: null,
+      qrMode: false,
+      qrPassword: null,
     };
     sessions.set(cid, s);
   }
   return s;
 }
 
+function clearQrState(s) {
+  if (!s) return;
+  s.qrToken = null;
+  s.qr = null;
+  if (s.qrPassword) {
+    const p = s.qrPassword;
+    s.qrPassword = null;
+    try { p.reject(new Error('QR login cancelled')); } catch {}
+  }
+}
+
 function broadcastAccounts() {
-  try { broadcast('telegram-user', { accounts: listAccounts() }); } catch {}
+  // Never broadcast the QR login token over the shared SSE stream - only the
+  // owner-only /telegram-user/accounts endpoint returns qr_data_url.
+  try { broadcast('telegram-user', { accounts: listAccounts(false) }); } catch {}
 }
 function emit(s) { s.updated_at = nowSec(); broadcastAccounts(); }
 
@@ -134,7 +152,7 @@ function listTgConnections() {
   } catch { return []; }
 }
 
-function accountStatus(row) {
+function accountStatus(row, includeQr = true) {
   const s = getSessionState(row.id);
   const sessionSaved = hasSession(row.id);
   return {
@@ -149,18 +167,22 @@ function accountStatus(row) {
     me: s?.me || null,
     last_error: s?.last_error || null,
     needs_code: s?.phase === 'code_sent',
+    needs_qr: s?.phase === 'qr_waiting',
     needs_password: s?.phase === 'password_needed',
+    login_method: s?.qrMode ? 'qr' : (s?.pending ? 'otp' : null),
+    qr_data_url: includeQr && s?.phase === 'qr_waiting' ? (s.qr?.dataUrl || null) : null,
+    qr_expires_at: s?.phase === 'qr_waiting' ? (s.qr?.expiresAt || null) : null,
   };
 }
 
-function listAccounts() { return listTgConnections().map(accountStatus); }
+function listAccounts(includeQr = true) { return listTgConnections().map((r) => accountStatus(r, includeQr)); }
 
 function getStatus(id) {
   const cid = Number(id);
   const row = db.db.prepare('SELECT id, name, enabled, account_id, extra FROM connections WHERE id = ? AND channel = ?').get(cid, CHANNEL);
   if (!row) { const err = new Error('Telegram account not found'); err.status = 404; throw err; }
   row.extra = safeJson(row.extra);
-  return accountStatus(row);
+  return accountStatus(row, true);
 }
 
 function resolveApiCreds(body = {}) {
@@ -284,6 +306,8 @@ async function connectClient(connectionId, client, row) {
   saveSessionString(connectionId, client);
   deleteAuthKey(connectionId, 'pending');
   s.pending = null;
+  s.qrMode = false;
+  clearQrState(s);
   await attachHandler(connectionId, client);
   emit(s);
   console.log(`[telegram-user] connected ${connectionId} (${s.me.name})`);
@@ -312,6 +336,8 @@ async function startLogin(body = {}) {
   const row = ensureConnectionRow({ id: body.id || body.connection_id, name: body.name, phone });
   const cid = row.id;
   const s = getSessionState(cid);
+  clearQrState(s);
+  s.qrMode = false;
   if (s.client) { try { await safeDisconnect(s.client); } catch {} }
   const client = makeClient(apiId, apiHash, '');
   s.phase = 'connecting'; s.last_error = null; emit(s);
@@ -340,6 +366,129 @@ async function startLogin(body = {}) {
   db.updateConnection(cid, { extra, name: row.name });
   emit(s);
   return { ok: true, id: cid, phase: s.phase, phone, message: 'OTP code Telegram par bhej diya gaya hai. Code enter karein.' };
+}
+
+// QR code login (Telegram's official auth.exportLoginToken / loginToken flow).
+// The QR encodes `tg://login?token=...`; scanning it in the Telegram app
+// authorizes this MTProto client with no phone number or OTP needed.
+async function startQrLogin(body = {}) {
+  const { apiId, apiHash } = resolveApiCreds(body);
+  const row = ensureConnectionRow({ id: body.id || body.connection_id, name: body.name });
+  const cid = row.id;
+  const s = getSessionState(cid);
+  clearQrState(s);
+  if (s.client) { try { await safeDisconnect(s.client); } catch {} }
+  s.client = null;
+  s.pending = null;
+  s.qrMode = true;
+  s.phase = 'connecting';
+  s.last_error = null;
+  emit(s);
+
+  const extra = safeJson(row.extra);
+  extra.api_id = apiId;
+  writeAuth(cid, 'config', { apiId, apiHash });
+  db.updateConnection(cid, { extra, name: row.name });
+
+  const client = makeClient(apiId, apiHash, '');
+  s.client = client;
+  const myToken = Symbol('qr-login');
+  s.qrToken = myToken;
+  const firstQr = {};
+  firstQr.promise = new Promise((resolve, reject) => { firstQr.resolve = resolve; firstQr.reject = reject; });
+  let firstQrDone = false;
+
+  (async () => {
+    try {
+      await client.connect();
+      if (s.qrToken !== myToken) return;
+      await client.signInUserWithQrCode({ apiId, apiHash }, {
+        qrCode: async ({ token, expires }) => {
+          if (s.qrToken !== myToken) return;
+          const url = `tg://login?token=${Buffer.from(token).toString('base64url')}`;
+          const dataUrl = await QRCode.toDataURL(url, { width: 280, margin: 1 });
+          if (s.qrToken !== myToken) return;
+          s.qr = { dataUrl, url, expiresAt: Date.now() + expires * 1000 };
+          s.phase = 'qr_waiting';
+          s.last_error = null;
+          emit(s);
+          if (!firstQrDone) { firstQrDone = true; firstQr.resolve(); }
+        },
+        password: async () => {
+          if (s.qrToken !== myToken) throw new Error('QR login cancelled');
+          s.qr = null;
+          s.phase = 'password_needed';
+          s.last_error = null;
+          emit(s);
+          return await new Promise((resolve, reject) => { s.qrPassword = { resolve, reject }; });
+        },
+        onError: async (err) => {
+          if (s.qrToken !== myToken) return true;
+          const p = s.qrPassword;
+          s.qrPassword = null;
+          if (p) { try { p.reject(err); } catch {} }
+          s.last_error = friendlyAuthError(err).message;
+          emit(s);
+          return false; // let the user retry the 2FA password
+        },
+      });
+      if (s.qrToken !== myToken) return;
+      s.qr = null;
+      const fresh = db.db.prepare('SELECT * FROM connections WHERE id = ?').get(cid);
+      fresh.extra = safeJson(fresh.extra);
+      await connectClient(cid, client, fresh);
+    } catch (e) {
+      if (s.qrToken !== myToken) return;
+      const info = friendlyAuthError(e);
+      s.qr = null;
+      s.qrMode = false;
+      s.phase = 'disconnected';
+      s.last_error = /QR login cancelled/i.test(info.message) ? null : info.message;
+      s.client = null;
+      emit(s);
+      if (!firstQrDone) {
+        firstQrDone = true;
+        firstQr.reject(new Error(s.last_error || 'QR code generate nahi ho saka.'));
+      }
+    }
+  })();
+
+  try {
+    await Promise.race([
+      firstQr.promise,
+      new Promise((_, reject) => setTimeout(() => reject(new Error('QR generate hone me waqt lag raha hai. Dobara koshish karein.')), 20000)),
+    ]);
+  } catch (e) {
+    clearQrState(s);
+    try { await safeDisconnect(client); } catch {}
+    s.client = null;
+    s.qrMode = false;
+    s.phase = 'disconnected';
+    s.last_error = e.message;
+    emit(s);
+    throw e;
+  }
+  return {
+    ok: true,
+    id: cid,
+    phase: s.phase,
+    qr_data_url: s.qr?.dataUrl || null,
+    expires_at: s.qr?.expiresAt || null,
+    message: 'QR code tayyar hai. Telegram app se scan karein.',
+  };
+}
+
+async function cancelQrLogin(body = {}) {
+  const cid = Number(body.id || body.connection_id);
+  if (!cid) { const err = new Error('connection id required'); err.status = 400; throw err; }
+  const s = getSessionState(cid);
+  clearQrState(s);
+  if (s.client) { try { await safeDisconnect(s.client); } catch {} }
+  s.client = null;
+  s.qrMode = false;
+  if (['qr_waiting', 'password_needed', 'connecting'].includes(s.phase)) s.phase = 'disconnected';
+  emit(s);
+  return { ok: true, id: cid, phase: s.phase };
 }
 
 async function resendCode(body = {}) {
@@ -400,9 +549,15 @@ async function confirmPassword(body = {}) {
   const cid = Number(body.id || body.connection_id);
   if (!cid) { const err = new Error('connection id required'); err.status = 400; throw err; }
   const s = getSessionState(cid);
-  if (!s.pending) { const err = new Error('Pehle login start karein.'); err.status = 400; throw err; }
   const password = String(body.password || '');
   if (!password) { const err = new Error('2FA password zaroori hai'); err.status = 400; throw err; }
+  if (s.qrPassword) {
+    const p = s.qrPassword;
+    s.qrPassword = null;
+    p.resolve(password);
+    return { ok: true, id: cid, phase: 'connecting', message: '2FA password check ho raha hai...' };
+  }
+  if (!s.pending) { const err = new Error('Pehle login start karein.'); err.status = 400; throw err; }
   try {
     const client = await ensureLoginClient(cid, s);
     await client.signInWithPassword({ apiId: s.pending.apiId, apiHash: s.pending.apiHash }, { password: () => password, onError: async () => {} });
@@ -443,6 +598,8 @@ async function autoStart() {
 async function logout(id) {
   const cid = Number(id);
   const s = getSessionState(cid);
+  clearQrState(s);
+  if (s) s.qrMode = false;
   if (s?.client) {
     try { await s.client.invoke(new Api.auth.LogOut()); } catch {}
     await safeDisconnect(s.client);
@@ -508,4 +665,4 @@ function getClient(id) {
   return s && s.phase === 'open' && s.client ? s.client : null;
 }
 
-module.exports = { CHANNEL, listAccounts, getStatus, startLogin, resendCode, confirmCode, confirmPassword, connectSaved, logout, removeAccount, autoStart, sendText, createAccount, getClient };
+module.exports = { CHANNEL, listAccounts, getStatus, startLogin, startQrLogin, cancelQrLogin, resendCode, confirmCode, confirmPassword, connectSaved, logout, removeAccount, autoStart, sendText, createAccount, getClient };

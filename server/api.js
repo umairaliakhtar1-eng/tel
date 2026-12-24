@@ -813,7 +813,7 @@ router.get('/telegram-user/config', requireAuth, requireOwner, (_req, res) => {
 });
 
 router.get('/telegram-user/accounts', requireAuth, requireOwner, (_req, res) => {
-  res.json({ accounts: tgUser.listAccounts() });
+  res.json({ accounts: tgUser.listAccounts(true) });
 });
 
 router.post('/telegram-user/accounts', requireAuth, requireOwner, (req, res) => {
@@ -831,6 +831,24 @@ router.post('/telegram-user/start-login', requireAuth, requireOwner, async (req,
     res.json(result);
   } catch (e) {
     res.status(e.status || 500).json({ error: e.message || 'Login start failed' });
+  }
+});
+
+router.post('/telegram-user/qr-start', requireAuth, requireOwner, async (req, res) => {
+  try {
+    const result = await tgUser.startQrLogin(req.body || {});
+    res.json(result);
+  } catch (e) {
+    res.status(e.status || 500).json({ error: e.message || 'QR login failed' });
+  }
+});
+
+router.post('/telegram-user/qr-cancel', requireAuth, requireOwner, async (req, res) => {
+  try {
+    const result = await tgUser.cancelQrLogin(req.body || {});
+    res.json(result);
+  } catch (e) {
+    res.status(e.status || 500).json({ error: e.message || 'QR cancel failed' });
   }
 });
 
