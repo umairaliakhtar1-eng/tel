@@ -1,0 +1,379 @@
+import { useCallback, useEffect, useState } from 'react';
+import { api } from '../api';
+
+export default function TelegramUserPanel() {
+  const [accounts, setAccounts] = useState([]);
+  const [name, setName] = useState('');
+  const [phone, setPhone] = useState('');
+  const [apiId, setApiId] = useState('');
+  const [apiHash, setApiHash] = useState('');
+  const [code, setCode] = useState('');
+  const [password, setPassword] = useState('');
+  const [activeId, setActiveId] = useState(null);
+  const [phase, setPhase] = useState('idle'); // idle|code_sent|password_needed
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState(null);
+  const [resendAt, setResendAt] = useState(0);
+  const [resendLeft, setResendLeft] = useState(0);
+
+  useEffect(() => {
+    const tick = () => setResendLeft(Math.max(0, Math.ceil((resendAt - Date.now()) / 1000)));
+    tick();
+    const t = setInterval(tick, 1000);
+    return () => clearInterval(t);
+  }, [resendAt]);
+
+  const load = useCallback(async () => {
+    try {
+      const r = await api.tgUserAccounts();
+      const list = r.accounts || [];
+      setAccounts(list);
+      // If a login is already waiting for OTP/2FA on the server (e.g. after a
+      // refresh or server restart), resume that flow instead of sending a new code.
+      const pending = list.find((a) => a.needs_code || a.needs_password);
+      if (pending) {
+        setActiveId((prev) =>
+          prev && list.some((a) => a.id === prev && (a.needs_code || a.needs_password))
+            ? prev
+            : pending.id
+        );
+        setPhase((p) => (p === 'idle' ? (pending.needs_password ? 'password_needed' : 'code_sent') : p));
+      }
+    } catch {
+      // Ignore - backend will return an error for non-owner users.
+    }
+  }, []);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  async function startLogin(e) {
+    e.preventDefault();
+    setBusy(true);
+    setMsg(null);
+    try {
+      const r = await api.tgUserStartLogin({
+        name: name.trim() || undefined,
+        phone: phone.trim(),
+        api_id: apiId.trim() || undefined,
+        api_hash: apiHash.trim() || undefined,
+      });
+      setActiveId(r.id);
+      setPhase('code_sent');
+      setMsg({ ok: true, text: r.message || 'OTP bhej diya gaya. Code enter karein.' });
+      setResendAt(Date.now() + 60000);
+      setCode('');
+      setPassword('');
+      await load();
+    } catch (err) {
+      setMsg({ ok: false, text: err.message });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function confirmCode(e) {
+    e.preventDefault();
+    if (!activeId) return;
+    setBusy(true);
+    setMsg(null);
+    try {
+      const r = await api.tgUserConfirmCode({ id: activeId, code: code.trim() });
+      const acc = r.account || r;
+      if (acc.needs_password || acc.phase === 'password_needed') {
+        setPhase('password_needed');
+        setMsg({ ok: true, text: '2FA password required. Password enter karein.' });
+      } else {
+        setPhase('idle');
+        setCode('');
+        setPassword('');
+        setPhone('');
+        setName('');
+        setMsg({ ok: true, text: 'Telegram account login ho gaya.' });
+        await load();
+      }
+    } catch (err) {
+      setMsg({ ok: false, text: err.message });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function confirmPassword(e) {
+    e.preventDefault();
+    if (!activeId) return;
+    setBusy(true);
+    setMsg(null);
+    try {
+      await api.tgUserConfirmPassword({ id: activeId, password });
+      setPhase('idle');
+      setCode('');
+      setPassword('');
+      setPhone('');
+      setName('');
+      setMsg({ ok: true, text: 'Telegram account login ho gaya (2FA).' });
+      await load();
+    } catch (err) {
+      setMsg({ ok: false, text: err.message });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function connect(id) {
+    setBusy(true);
+    setMsg(null);
+    try {
+      await api.tgUserConnect(id);
+      setMsg({ ok: true, text: 'Connected.' });
+      await load();
+    } catch (err) {
+      setMsg({ ok: false, text: err.message });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function logout(id) {
+    if (!window.confirm('Logout this Telegram account?')) return;
+    setBusy(true);
+    setMsg(null);
+    try {
+      await api.tgUserLogout(id);
+      setMsg({ ok: true, text: 'Logged out.' });
+      await load();
+    } catch (err) {
+      setMsg({ ok: false, text: err.message });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function remove(id) {
+    if (!window.confirm('Remove this Telegram account?')) return;
+    setBusy(true);
+    setMsg(null);
+    try {
+      await api.tgUserDelete(id);
+      setMsg({ ok: true, text: 'Removed.' });
+      await load();
+    } catch (err) {
+      setMsg({ ok: false, text: err.message });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="mt-6 rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
+      <div className="flex items-start justify-between gap-4">
+        <div>
+          <h2 className="text-base font-semibold text-slate-800">Telegram Personal Accounts (OTP Login)</h2>
+          <p className="mt-1 text-xs text-slate-500">
+            Personal Telegram account login karein (phone + OTP). Multiple accounts add ho sakte hain.
+            Sab chats aik hi Inbox me aayengi aur har chat par account name show hoga.
+          </p>
+        </div>
+        <button
+          onClick={load}
+          className="rounded border border-slate-200 px-2 py-1 text-xs text-slate-600 hover:bg-slate-50"
+        >
+          Refresh
+        </button>
+      </div>
+
+      {msg && (
+        <div
+          className={`mt-3 rounded-lg px-3 py-2 text-sm ${
+            msg.ok ? 'bg-emerald-50 text-emerald-700' : 'bg-red-50 text-red-700'
+          }`}
+        >
+          {msg.text}
+        </div>
+      )}
+
+      <form onSubmit={startLogin} className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2">
+        <label className="block">
+          <span className="mb-1 block text-xs font-medium text-slate-600">Account name (optional)</span>
+          <input
+            className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="My Telegram"
+          />
+        </label>
+        <label className="block">
+          <span className="mb-1 block text-xs font-medium text-slate-600">Phone number (with country code)</span>
+          <input
+            className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
+            value={phone}
+            onChange={(e) => setPhone(e.target.value)}
+            placeholder="+923001234567"
+            required
+          />
+        </label>
+        <label className="block">
+          <span className="mb-1 block text-xs font-medium text-slate-600">API ID (my.telegram.org)</span>
+          <input
+            className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
+            value={apiId}
+            onChange={(e) => setApiId(e.target.value)}
+            placeholder="123456"
+          />
+        </label>
+        <label className="block">
+          <span className="mb-1 block text-xs font-medium text-slate-600">API Hash</span>
+          <input
+            className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
+            value={apiHash}
+            onChange={(e) => setApiHash(e.target.value)}
+            placeholder="abcdef..."
+          />
+        </label>
+        <div className="md:col-span-2 flex flex-wrap items-center gap-2">
+          <button
+            disabled={busy}
+            className="rounded-lg bg-gradient-to-br from-brand to-lemon px-4 py-2 text-sm font-semibold text-white disabled:opacity-50"
+          >
+            {busy ? 'Please wait...' : 'Send OTP'}
+          </button>
+          <span className="text-xs text-slate-500">
+            API ID/Hash .env me bhi set ho sakte hain (TELEGRAM_API_ID / TELEGRAM_API_HASH).
+          </span>
+        </div>
+      </form>
+
+      {phase === 'code_sent' && (
+        <form onSubmit={confirmCode} className="mt-4 rounded-lg border border-amber-200 bg-amber-50 p-3">
+          <div className="text-sm font-medium text-amber-800">OTP code enter karein (Telegram par aaya hoga)</div>
+          <div className="mt-2 flex gap-2">
+            <input
+              className="flex-1 rounded-lg border border-amber-200 px-3 py-2 text-sm"
+              value={code}
+              onChange={(e) => setCode(e.target.value)}
+              placeholder="12345"
+            />
+            <button
+              disabled={busy}
+              className="rounded-lg bg-amber-600 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50"
+            >
+              Confirm Code
+            </button>
+            <button
+              type="button"
+              disabled={busy || resendLeft > 0}
+              onClick={async () => {
+                setBusy(true);
+                setMsg(null);
+                try {
+                  const r = await api.tgUserResendCode({ id: activeId });
+                  setMsg({ ok: true, text: r.message || 'OTP dobara bhej diya gaya.' });
+                  setResendAt(Date.now() + 60000);
+                } catch (err) {
+                  setMsg({ ok: false, text: err.message });
+                  if (err.status === 429) setResendAt(Date.now() + 60000);
+                } finally {
+                  setBusy(false);
+                }
+              }}
+              className="rounded-lg border border-amber-300 px-4 py-2 text-sm font-semibold text-amber-800 hover:bg-amber-100 disabled:opacity-50"
+            >
+              {resendLeft > 0 ? `Resend OTP (${resendLeft}s)` : 'Resend OTP'}
+            </button>
+          </div>
+          <div className="mt-2 text-xs text-amber-700">
+            Code Telegram app ke “Telegram Login” chat me ya SMS me aata hai. Thoda wait karein, phir Resend dabayein.
+            Agar <b>PHONE_PASSWORD_FLOOD</b> aaye to 5–10 min wait karein aur ek hi dafa code mangayein — baar baar Resend dabane se rest barh jata hai.
+          </div>
+        </form>
+      )}
+
+      {phase === 'password_needed' && (
+        <form onSubmit={confirmPassword} className="mt-4 rounded-lg border border-amber-200 bg-amber-50 p-3">
+          <div className="text-sm font-medium text-amber-800">2FA password enter karein</div>
+          <div className="mt-2 flex gap-2">
+            <input
+              type="password"
+              className="flex-1 rounded-lg border border-amber-200 px-3 py-2 text-sm"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              placeholder="Telegram 2FA password"
+            />
+            <button
+              disabled={busy}
+              className="rounded-lg bg-amber-600 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50"
+            >
+              Confirm Password
+            </button>
+          </div>
+        </form>
+      )}
+
+      <div className="mt-5 space-y-2">
+        {accounts.length === 0 ? (
+          <div className="text-sm text-slate-500">No Telegram personal accounts yet.</div>
+        ) : (
+          accounts.map((a) => (
+            <div key={a.id} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 px-3 py-2">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <span className="font-medium text-slate-800">{a.name}</span>
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+                      a.connected
+                        ? 'bg-emerald-100 text-emerald-700'
+                        : a.needs_code || a.needs_password
+                          ? 'bg-amber-100 text-amber-700'
+                          : 'bg-slate-100 text-slate-600'
+                    }`}
+                  >
+                    {a.connected
+                      ? 'Connected'
+                      : a.needs_code
+                        ? 'OTP needed'
+                        : a.needs_password
+                          ? '2FA needed'
+                          : a.phase || 'Disconnected'}
+                  </span>
+                </div>
+                <div className="text-xs text-slate-500">
+                  {a.phone || a.me?.phone || 'No phone'}
+                  {a.me?.username ? ` · @${a.me.username}` : ''}
+                  {a.last_error ? ` · Error: ${a.last_error}` : ''}
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                {!a.connected && a.has_session && (
+                  <button
+                    disabled={busy}
+                    onClick={() => connect(a.id)}
+                    className="rounded border border-slate-200 px-2 py-1 text-xs hover:bg-slate-50"
+                  >
+                    Connect
+                  </button>
+                )}
+                {a.connected && (
+                  <button
+                    disabled={busy}
+                    onClick={() => logout(a.id)}
+                    className="rounded border border-slate-200 px-2 py-1 text-xs hover:bg-slate-50"
+                  >
+                    Logout
+                  </button>
+                )}
+                <button
+                  disabled={busy}
+                  onClick={() => remove(a.id)}
+                  className="rounded border border-red-200 px-2 py-1 text-xs text-red-600 hover:bg-red-50"
+                >
+                  Remove
+                </button>
+              </div>
+            </div>
+          ))
+        )}
+      </div>
+    </div>
+  );
+}
