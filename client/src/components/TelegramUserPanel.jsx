@@ -234,6 +234,38 @@ export default function TelegramUserPanel() {
     }
   }
 
+  async function restoreFromR2() {
+    setBusy(true);
+    setMsg(null);
+    try {
+      const r = await api.tgUserImportAccounts({ from_r2: true });
+      setMsg({ ok: true, text: `R2 backup se ${r.imported} naye + ${r.updated} existing accounts restore hue (${r.auth_imported} sessions).` });
+      await load();
+    } catch (err) {
+      setMsg({ ok: false, text: err.message });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function importAccountsFile(e) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setBusy(true);
+    setMsg(null);
+    try {
+      const data = JSON.parse(await file.text());
+      const r = await api.tgUserImportAccounts(data);
+      setMsg({ ok: true, text: `File se ${r.imported} naye + ${r.updated} existing accounts restore hue (${r.auth_imported} sessions).` });
+      await load();
+    } catch (err) {
+      setMsg({ ok: false, text: err.message || 'Import file invalid hai.' });
+    } finally {
+      setBusy(false);
+    }
+  }
+
   const activeAccount = accounts.find((a) => a.id === activeId);
   const displayedQr = qrUrl || activeAccount?.qr_data_url;
 
@@ -520,6 +552,22 @@ export default function TelegramUserPanel() {
             </div>
           ))
         )}
+      </div>
+
+      <div className="mt-4 flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 p-3">
+        <span className="text-xs font-medium text-slate-600">Deploy ke baad inbox accounts wapas laayein:</span>
+        <button
+          type="button"
+          disabled={busy}
+          onClick={restoreFromR2}
+          className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+        >
+          Restore from R2 backup
+        </button>
+        <label className="cursor-pointer rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100">
+          Import accounts JSON
+          <input type="file" accept=".json,application/json" onChange={importAccountsFile} className="hidden" disabled={busy} />
+        </label>
       </div>
     </div>
   );

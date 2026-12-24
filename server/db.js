@@ -755,6 +755,7 @@ function createConnection(input) {
       t,
       t
     );
+  touchSnapshot();
   return getConnection(Number(r.lastInsertRowid));
 }
 
@@ -789,12 +790,15 @@ function updateConnection(id, patch) {
   params.push(id);
 
   db.prepare(`UPDATE connections SET ${fields.join(', ')} WHERE id = ?`).run(...params);
+  touchSnapshot();
   return getConnection(id);
 }
 
 function deleteConnection(id) {
   db.prepare('UPDATE conversations SET connection_id = NULL WHERE connection_id = ?').run(id);
-  return db.prepare('DELETE FROM connections WHERE id = ?').run(id);
+  const result = db.prepare('DELETE FROM connections WHERE id = ?').run(id);
+  touchSnapshot();
+  return result;
 }
 
 // The account for this channel whose webhook payload came from this

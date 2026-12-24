@@ -112,7 +112,7 @@ async function main() {
   // Mounted BEFORE express.json so we can capture the raw body for HMAC verification.
   app.use('/webhook', webhookRouter);
 
-  app.use(express.json());
+  app.use(express.json({ limit: '5mb' }));
 
   // Public media files (Meta fetches attachment URLs server-side on our behalf).
   app.use('/uploads', express.static(config.uploadDir));

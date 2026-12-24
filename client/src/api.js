@@ -125,6 +125,7 @@ export const api = {
 
   tgUserConfig: () => request('/telegram-user/config'),
   tgUserAccounts: () => request('/telegram-user/accounts'),
+  tgUserImportAccounts: (payload) => request('/telegram-user/import-accounts', { method: 'POST', body: payload }),
   tgUserCreate: (name) => request('/telegram-user/accounts', { method: 'POST', body: { name } }),
   tgUserStartLogin: (payload) => request('/telegram-user/start-login', { method: 'POST', body: payload }),
   tgUserQrStart: (payload) => request('/telegram-user/qr-start', { method: 'POST', body: payload }),

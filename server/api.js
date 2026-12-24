@@ -14,6 +14,7 @@ const tgUser = require('./services/telegram-user');
 const tgBulk = require('./services/tg-bulk');
 const webhooklog = require('./services/webhooklog');
 const dbSnapshot = require('./services/db-snapshot');
+const tgImport = require('./services/telegram-import');
 const ai = require('./services/ai');
 const kbLearn = require('./services/kb-learn');
 const { broadcast } = require('./realtime');
@@ -99,6 +100,9 @@ router.get('/db-status', requireAuth, requireAdmin, async (req, res) => {
   }
   res.json({
     conversations: db.countConversations(),
+    connections: db.db.prepare('SELECT count(*) AS n FROM connections').get().n,
+    telegram_accounts: db.db.prepare("SELECT count(*) AS n FROM connections WHERE channel = 'telegram_user'").get().n,
+    telegram_auth_rows: db.db.prepare('SELECT count(*) AS n FROM telegram_auth').get().n,
     snapshot: dbSnapshot.getStatus(),
     forced_snapshot: forced,
   });
@@ -814,6 +818,22 @@ router.get('/telegram-user/config', requireAuth, requireOwner, (_req, res) => {
 
 router.get('/telegram-user/accounts', requireAuth, requireOwner, (_req, res) => {
   res.json({ accounts: tgUser.listAccounts(true) });
+});
+
+// Restore inbox accounts lost on a deploy: either merge a JSON export from a
+// local DB, or pull the missing accounts back out of the R2 snapshot.
+router.post('/telegram-user/import-accounts', requireAuth, requireOwner, async (req, res) => {
+  try {
+    const body = req.body || {};
+    const result = body.from_r2
+      ? await tgImport.restoreFromR2Snapshot()
+      : tgImport.mergeTelegramAccounts(body);
+    // Reconnect restored sessions immediately.
+    try { await tgUser.autoStart(); } catch (e) { console.warn('[telegram-import] autoStart fail:', e.message); }
+    res.json(result);
+  } catch (e) {
+    res.status(e.status || 500).json({ error: e.message || 'Import failed' });
+  }
 });
 
 router.post('/telegram-user/accounts', requireAuth, requireOwner, (req, res) => {
