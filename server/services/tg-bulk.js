@@ -31,6 +31,10 @@ const BREAK_EVERY = envInt('TG_BULK_BREAK_EVERY', 25);
 const BREAK_MS = envInt('TG_BULK_BREAK_MS', 120000);
 const JOB_COOLDOWN_MS = envInt('TG_BULK_JOB_COOLDOWN_SECONDS', 60) * 1000;
 const ERROR_COOLDOWN_MS = envInt('TG_BULK_ERROR_COOLDOWN_MINUTES', 20) * 60000;
+// PEER_FLOOD is Telegram's account-level spam flag (no FLOOD_WAIT seconds are
+// returned). Rest grows progressively on repeated hits so we stop hammering a
+// flagged account every 20 minutes; cap it via env if needed.
+const PEER_FLOOD_MAX_COOLDOWN_SEC = envInt('TG_BULK_PEER_FLOOD_MAX_COOLDOWN_MINUTES', 360) * 60;
 // Retryable Telegram throttling (PEER_FLOOD, FLOOD_WAIT, spam warnings).
 // A recipient blocking us is NOT retryable — that stays a permanent failure.
 const SPAM_ERROR_RE = /flood|spam|ban|restrict|too many|rate.?limit|cooldown/i;
@@ -47,6 +51,7 @@ const LIMITS = {
   daily_cap: DAILY_CAP,
   break_every: BREAK_EVERY,
   break_ms: BREAK_MS,
+  peer_flood_max_cooldown_minutes: Math.round(PEER_FLOOD_MAX_COOLDOWN_SEC / 60),
   max_message_chars: MAX_MESSAGE_CHARS,
   max_caption_chars: MAX_CAPTION_CHARS,
 };
@@ -101,9 +106,12 @@ function getCounters(connectionId) {
   return row;
 }
 
+const floodStrikes = new Map(); // connection_id -> consecutive PEER_FLOOD count
+
 function recordSent(connectionId) {
   const cid = Number(connectionId);
   getCounters(cid);
+  floodStrikes.delete(cid);
   db.db.prepare(`UPDATE tg_user_send_counters
     SET hour_count = hour_count + 1, day_count = day_count + 1, total_sent = total_sent + 1, updated_at = ?
     WHERE connection_id = ?`).run(nowSec(), cid);
@@ -388,18 +396,27 @@ function pauseJobWithReason(job, reason) {
 function handleSendError(job, item, name, err) {
   const message = String(err?.message || err || 'Unknown error').slice(0, 300);
   const wait = floodWaitSeconds(err);
+  const peerFlood = /PEER_FLOOD/i.test(message);
   const throttle = wait > 0 || SPAM_ERROR_RE.test(message);
 
   if (throttle) {
     item.status = 'pending';
     item.error = `${message} — baad me retry`;
     persistResult(job, item);
-    const until = nowSec() + (wait > 0 ? Math.min(wait + 30, 3600) : ERROR_COOLDOWN_MS / 1000);
+    let cooldownSec;
+    if (peerFlood && wait === 0) {
+      const strike = (floodStrikes.get(item.connection_id) || 0) + 1;
+      floodStrikes.set(item.connection_id, strike);
+      cooldownSec = Math.min(PEER_FLOOD_MAX_COOLDOWN_SEC, (ERROR_COOLDOWN_MS / 1000) * Math.min(8, 2 ** (strike - 1)));
+    } else {
+      cooldownSec = wait > 0 ? Math.min(wait + 30, 3600) : ERROR_COOLDOWN_MS / 1000;
+    }
+    const until = nowSec() + cooldownSec;
     setCooldown(item.connection_id, until);
     const mins = Math.max(1, Math.ceil((until - nowSec()) / 60));
     return wait > 0
       ? `"${name}" ko Telegram ne ${wait}s wait karne ko kaha (${mins} min rest). Baaki accounts chal rahe hain; iske pending numbers baad me retry honge.`
-      : `"${name}" par ${message.slice(0, 80)} (${mins} min rest). Baaki accounts chal rahe hain; iske pending numbers baad me retry honge.`;
+      : `"${name}" par ${message.slice(0, 80)} (${mins} min rest). Baaki accounts chal rahe hain; Resume par iske pending numbers healthy accounts par shift ho sakte hain.`;
   }
 
   item.status = 'failed';
@@ -767,10 +784,52 @@ function pauseJob(id) {
   return summarizeJob(job);
 }
 
+// A PEER_FLOOD account may stay in cooldown longer than the rest of the run.
+// On Resume, move its pending numbers to healthy connected accounts so the
+// campaign finishes instead of repeatedly retrying the same flagged account.
+function reassignBlockedPending(job) {
+  const accounts = tgUser.listAccounts();
+  const healthy = accounts.filter(
+    (a) => job.account_ids.includes(a.id) && a.connected && !quotaMessage(getQuota(a.id), a.name)
+  );
+  if (!healthy.length) return 0;
+  const healthyIds = new Set(healthy.map((a) => a.id));
+  const used = new Map(healthy.map((a) => [a.id, 0]));
+  for (const r of job.results) {
+    if (r.status === 'pending' && healthyIds.has(r.connection_id)) {
+      used.set(r.connection_id, (used.get(r.connection_id) || 0) + 1);
+    }
+  }
+  let cursor = 0;
+  let moved = 0;
+  for (const r of job.results) {
+    if (r.status !== 'pending' || !r.connection_id || healthyIds.has(r.connection_id)) continue;
+    let tries = 0;
+    while (tries < healthy.length) {
+      const target = healthy[cursor % healthy.length];
+      cursor += 1;
+      tries += 1;
+      const count = used.get(target.id) || 0;
+      if (job.limit_per_account > 0 && count >= job.limit_per_account) continue;
+      used.set(target.id, count + 1);
+      r.connection_id = target.id;
+      r.connection_name = target.name;
+      r.error = 'Rest me hone wale account se healthy account par shift kiya gaya';
+      persistResult(job, r);
+      moved += 1;
+      break;
+    }
+  }
+  if (moved) dbSnapshot.requestSnapshot();
+  return moved;
+}
+
 function resumeJob(id) {
   const job = findJob(id);
   if (!job) return null;
   if (job.status !== 'paused') return summarizeJob(job);
+
+  reassignBlockedPending(job);
 
   const pendingByAccount = new Map();
   for (const r of job.results) {
