@@ -33,22 +33,20 @@ export default function TelegramUserPanel() {
       setAccounts(list);
       // If a login is already waiting for QR/OTP/2FA on the server (e.g. after a
       // refresh or server restart), resume that flow instead of starting a new one.
-      const pending = list.find((a) => a.needs_qr || a.needs_code || a.needs_password);
+      const isPending = (a) => a.needs_qr || a.needs_code || a.needs_password;
+      const pending = list.find((a) => a.id === activeId && isPending(a)) || list.find(isPending);
       if (pending) {
-        setActiveId((prev) =>
-          prev && list.some((a) => a.id === prev && (a.needs_qr || a.needs_code || a.needs_password))
-            ? prev
-            : pending.id
-        );
+        setActiveId(pending.id);
         if (pending.needs_qr) setLoginMode('qr');
+        if (pending.needs_code) setLoginMode('otp');
         setPhase((p) =>
-          p === 'idle' || p === 'connecting'
-            ? pending.needs_password
-              ? 'password_needed'
-              : pending.needs_qr
-                ? 'qr_waiting'
-                : 'code_sent'
-            : p
+          pending.needs_password
+            ? 'password_needed'
+            : pending.needs_qr
+              ? 'qr_waiting'
+              : pending.needs_code
+                ? 'code_sent'
+                : p
         );
       } else {
         setPhase((p) => (p === 'qr_waiting' || p === 'connecting' ? 'idle' : p));
@@ -56,20 +54,21 @@ export default function TelegramUserPanel() {
     } catch {
       // Ignore - backend will return an error for non-owner users.
     }
-  }, []);
+  }, [activeId]);
+
+  useEffect(() => { load(); }, [load]);
 
   useEffect(() => {
-    load();
     api
       .tgUserConfig()
       .then((r) => setEnvApiConfigured(!!r.env_api_configured))
       .catch(() => {});
-  }, [load]);
+  }, []);
 
-  // Poll while waiting for a QR scan so token refreshes and login completion
-  // show up automatically.
+  // Poll while waiting for a QR scan / 2FA so token refreshes and login
+  // completion show up automatically.
   useEffect(() => {
-    if (phase !== 'qr_waiting' && phase !== 'connecting') return;
+    if (!['qr_waiting', 'connecting', 'password_needed'].includes(phase)) return;
     const t = setInterval(load, 2500);
     return () => clearInterval(t);
   }, [phase, load]);
@@ -466,12 +465,32 @@ export default function TelegramUserPanel() {
                   </span>
                 </div>
                 <div className="text-xs text-slate-500">
-                  {a.phone || a.me?.phone || 'No phone'}
+                  {a.phone || a.me?.phone || (a.needs_password ? 'Phone dikhega 2FA complete hone ke baad' : 'No phone')}
                   {a.me?.username ? ` · @${a.me.username}` : ''}
                   {a.last_error ? ` · Error: ${a.last_error}` : ''}
                 </div>
+                {a.needs_password && <AccountTwoFa account={a} onDone={load} />}
               </div>
               <div className="flex items-center gap-2">
+                {(a.needs_qr || (a.needs_password && a.login_method === 'qr')) && (
+                  <button
+                    disabled={busy}
+                    onClick={async () => {
+                      setBusy(true);
+                      try {
+                        await api.tgUserQrCancel({ id: a.id });
+                        await load();
+                      } catch (err) {
+                        setMsg({ ok: false, text: err.message });
+                      } finally {
+                        setBusy(false);
+                      }
+                    }}
+                    className="rounded border border-slate-200 px-2 py-1 text-xs text-slate-600 hover:bg-slate-50"
+                  >
+                    Cancel
+                  </button>
+                )}
                 {!a.connected && a.has_session && (
                   <button
                     disabled={busy}
@@ -503,5 +522,49 @@ export default function TelegramUserPanel() {
         )}
       </div>
     </div>
+  );
+}
+
+// QR scan completes authorization but Telegram still asks for the 2FA password
+// on protected accounts. Give each pending account its own inline 2FA form so
+// multiple "2FA needed" accounts can be finished independently.
+function AccountTwoFa({ account, onDone }) {
+  const [value, setValue] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  async function submit(e) {
+    e.preventDefault();
+    if (!value.trim()) return;
+    setBusy(true);
+    setError('');
+    try {
+      await api.tgUserConfirmPassword({ id: account.id, password: value });
+      setValue('');
+      await onDone();
+    } catch (err) {
+      setError(err.message || '2FA fail ho gayi.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <form onSubmit={submit} className="mt-2 flex flex-wrap items-center gap-2">
+      <input
+        type="password"
+        value={value}
+        onChange={(e) => setValue(e.target.value)}
+        placeholder="Telegram 2FA password"
+        className="w-56 rounded-lg border border-amber-300 px-3 py-1.5 text-sm"
+      />
+      <button
+        disabled={busy}
+        className="rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
+      >
+        {busy ? 'Checking...' : 'Submit 2FA'}
+      </button>
+      {error && <span className="text-xs text-red-600">{error}</span>}
+    </form>
   );
 }

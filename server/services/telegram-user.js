@@ -557,6 +557,11 @@ async function confirmPassword(body = {}) {
     p.resolve(password);
     return { ok: true, id: cid, phase: 'connecting', message: '2FA password check ho raha hai...' };
   }
+  if (s.qrMode && s.phase === 'password_needed') {
+    const err = new Error('QR login session expire ho gaya hai. Cancel karke dobara QR scan karein.');
+    err.status = 400;
+    throw err;
+  }
   if (!s.pending) { const err = new Error('Pehle login start karein.'); err.status = 400; throw err; }
   try {
     const client = await ensureLoginClient(cid, s);
