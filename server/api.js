@@ -808,6 +808,10 @@ router.get('/reports/daily-clients', requireAuth, requireOwner, (req, res) => {
 
 // -------------------------------------- Telegram personal accounts (owner only)
 // Login with phone + OTP (+2FA) using MTProto. Sessions stored encrypted in DB.
+router.get('/telegram-user/config', requireAuth, requireOwner, (_req, res) => {
+  res.json({ env_api_configured: !!(config.telegramApiId && config.telegramApiHash) });
+});
+
 router.get('/telegram-user/accounts', requireAuth, requireOwner, (_req, res) => {
   res.json({ accounts: tgUser.listAccounts() });
 });

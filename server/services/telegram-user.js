@@ -167,7 +167,7 @@ function resolveApiCreds(body = {}) {
   const apiId = Number(body.api_id || body.apiId || config.telegramApiId || 0);
   const apiHash = String(body.api_hash || body.apiHash || config.telegramApiHash || '').trim();
   if (!apiId || !apiHash) {
-    const err = new Error('Telegram API ID aur API Hash chahiye (my.telegram.org se). Env: TELEGRAM_API_ID / TELEGRAM_API_HASH, ya form me dal dein.');
+    const err = new Error('Telegram API ID aur API Hash chahiye (my.telegram.org → API Development Tools). Form me API ID/Hash dal dein, ya server environment me TELEGRAM_API_ID / TELEGRAM_API_HASH set karein (Render Dashboard → Environment).');
     err.status = 400;
     throw err;
   }

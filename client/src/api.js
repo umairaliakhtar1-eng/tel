@@ -123,6 +123,7 @@ export const api = {
   waQrPause: (id) => request(`/wa-qr/bulk/${id}/pause`, { method: 'POST' }),
   waQrResume: (id) => request(`/wa-qr/bulk/${id}/resume`, { method: 'POST' }),
 
+  tgUserConfig: () => request('/telegram-user/config'),
   tgUserAccounts: () => request('/telegram-user/accounts'),
   tgUserCreate: (name) => request('/telegram-user/accounts', { method: 'POST', body: { name } }),
   tgUserStartLogin: (payload) => request('/telegram-user/start-login', { method: 'POST', body: payload }),

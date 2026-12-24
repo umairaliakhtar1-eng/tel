@@ -15,6 +15,7 @@ export default function TelegramUserPanel() {
   const [msg, setMsg] = useState(null);
   const [resendAt, setResendAt] = useState(0);
   const [resendLeft, setResendLeft] = useState(0);
+  const [envApiConfigured, setEnvApiConfigured] = useState(false);
 
   useEffect(() => {
     const tick = () => setResendLeft(Math.max(0, Math.ceil((resendAt - Date.now()) / 1000)));
@@ -46,6 +47,10 @@ export default function TelegramUserPanel() {
 
   useEffect(() => {
     load();
+    api
+      .tgUserConfig()
+      .then((r) => setEnvApiConfigured(!!r.env_api_configured))
+      .catch(() => {});
   }, [load]);
 
   async function startLogin(e) {
@@ -239,7 +244,9 @@ export default function TelegramUserPanel() {
             {busy ? 'Please wait...' : 'Send OTP'}
           </button>
           <span className="text-xs text-slate-500">
-            API ID/Hash .env me bhi set ho sakte hain (TELEGRAM_API_ID / TELEGRAM_API_HASH).
+            {envApiConfigured
+              ? 'Server par TELEGRAM_API_ID / TELEGRAM_API_HASH configured hai — ye fields khali chhor kar Send OTP dabayein.'
+              : 'API ID/Hash yahan dal dein (my.telegram.org → API Development Tools), ya server env me TELEGRAM_API_ID / TELEGRAM_API_HASH set karein.'}
           </span>
         </div>
       </form>
