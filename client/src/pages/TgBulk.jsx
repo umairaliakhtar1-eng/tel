@@ -474,8 +474,8 @@ export default function TgBulk() {
               Zeus9115 — TG Bulk Sending
             </h1>
             <p className="mt-1 text-sm text-slate-500">
-              Added Telegram personal accounts se bulk messages bhejein — delay, media, per-account limit,
-              CSV/TXT numbers aur saved live sending log ke sath. Owner-only.
+              Added Telegram personal accounts se bulk messages bhejein — har selected account ek hi wave me parallel message bhejta hai,
+              phir aapke set delay ke baad agla wave. CSV/TXT numbers aur saved live sending log ke sath.
             </p>
             <p className="mt-1 text-xs text-slate-400">
               {connected.length} connected / {accounts.length} personal accounts
@@ -503,6 +503,13 @@ export default function TgBulk() {
 
         {err ? <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{err}</div> : null}
         {notice ? <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-700">{notice}</div> : null}
+
+        {data && data.credits && (
+          <div className={`rounded-xl border px-4 py-3 text-sm ${data.credits.balance > 0 ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : 'border-amber-200 bg-amber-50 text-amber-800'}`}>
+            <span className="font-semibold">Aapka TG sending balance:</span> {data.credits.balance} messages
+            {data.credits.balance <= 0 ? ' — owner se credits add karwayein.' : ` (used ${data.credits.total_used || 0})`}
+          </div>
+        )}
 
         {/* Account selection + per-account safety quota */}
         {accounts.length ? (

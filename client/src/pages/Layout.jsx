@@ -143,11 +143,11 @@ export default function Layout() {
                     <MenuLink to="/inbox" badge={unread} onPick={() => setMenuOpen(false)}>
                       Inbox
                     </MenuLink>
+                    <MenuLink to="/tg-bulk" onPick={() => setMenuOpen(false)}>
+                      TG Bulk Sending
+                    </MenuLink>
                     {user.role === 'owner' ? (
                       <>
-                        <MenuLink to="/tg-bulk" onPick={() => setMenuOpen(false)}>
-                          TG Bulk Sending
-                        </MenuLink>
                         <MenuLink to="/reports" onPick={() => setMenuOpen(false)}>
                           Daily Report
                         </MenuLink>

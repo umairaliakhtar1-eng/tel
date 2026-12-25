@@ -198,6 +198,26 @@ CREATE TABLE IF NOT EXISTS tg_user_bulk_campaigns (
 );
 CREATE INDEX IF NOT EXISTS idx_tg_bulk_campaigns_queue ON tg_user_bulk_campaigns(status, queue_order, created_at);
 
+-- Admin message credits used for Telegram bulk sending. Owner is unlimited
+-- (no row needed). Every add/deduct is recorded in the ledger for auditing.
+CREATE TABLE IF NOT EXISTS admin_credits (
+  agent_id INTEGER PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
+  balance INTEGER NOT NULL DEFAULT 0,
+  total_added INTEGER NOT NULL DEFAULT 0,
+  total_used INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+CREATE TABLE IF NOT EXISTS admin_credit_ledger (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  agent_id INTEGER NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  delta INTEGER NOT NULL,
+  reason TEXT NOT NULL DEFAULT '',
+  job_id TEXT,
+  created_by INTEGER,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+CREATE INDEX IF NOT EXISTS idx_admin_credit_ledger_agent ON admin_credit_ledger(agent_id, id DESC);
+
 -- AI Knowledge Base. FAQs are the ONLY source of approved business answers
 -- for the AI receptionist. Everything is stored in SQLite so admin edits are
 -- live immediately - no redeploy or code change is needed.
@@ -296,6 +316,15 @@ if (!msgCols.includes('sender')) {
 }
 if (!msgCols.includes('reply_to_id')) {
   db.exec(`ALTER TABLE messages ADD COLUMN reply_to_id INTEGER`);
+}
+// Track which admin/owner started a Telegram bulk job or saved a campaign.
+const tgJobCols = db.prepare('PRAGMA table_info(tg_user_bulk_jobs)').all().map((c) => c.name);
+if (!tgJobCols.includes('created_by')) {
+  db.exec('ALTER TABLE tg_user_bulk_jobs ADD COLUMN created_by INTEGER');
+}
+const tgCampCols = db.prepare('PRAGMA table_info(tg_user_bulk_campaigns)').all().map((c) => c.name);
+if (!tgCampCols.includes('created_by')) {
+  db.exec('ALTER TABLE tg_user_bulk_campaigns ADD COLUMN created_by INTEGER');
 }
 // "Edit" feature: Meta cannot change an already-sent message, so the
 // corrected text becomes a new message and the old one is marked here
@@ -648,6 +677,90 @@ function deleteAgent(id) {
   db.prepare('UPDATE conversations SET assigned_agent_id = NULL WHERE assigned_agent_id = ?').run(id);
   db.prepare('UPDATE messages SET agent_id = NULL WHERE agent_id = ?').run(id);
   return db.prepare('DELETE FROM agents WHERE id = ?').run(id);
+}
+
+// ------------------------------------------------------- admin TG credits
+// Owner grants message credits to an admin; each successful Telegram bulk
+// message consumes 1 credit from the admin who started the job.
+
+function getAdminCredits(agentId) {
+  const row = db.prepare('SELECT * FROM admin_credits WHERE agent_id = ?').get(Number(agentId));
+  return row || {
+    agent_id: Number(agentId), balance: 0, total_added: 0, total_used: 0, updated_at: null,
+  };
+}
+
+function listAdminCredits() {
+  return db.prepare(`SELECT a.id AS agent_id, a.name, a.email, a.role,
+      COALESCE(c.balance, 0) AS balance,
+      COALESCE(c.total_added, 0) AS total_added,
+      COALESCE(c.total_used, 0) AS total_used,
+      c.updated_at
+    FROM agents a LEFT JOIN admin_credits c ON c.agent_id = a.id
+    WHERE a.role = 'admin'
+    ORDER BY a.name`);
+}
+
+function addAdminCredits(agentId, amount, createdBy = null, reason = '') {
+  const id = Number(agentId);
+  const n = Math.round(Number(amount));
+  if (!Number.isInteger(id) || id <= 0) { const err = new Error('Admin not found'); err.status = 400; throw err; }
+  if (!Number.isInteger(n) || n <= 0 || n > 1000000) {
+    const err = new Error('Balance 1 se 1000000 credits ke beech me honi chahiye.'); err.status = 400; throw err;
+  }
+  const agent = findAgentById(id);
+  if (!agent || agent.role !== 'admin') { const err = new Error('Admin account not found'); err.status = 404; throw err; }
+  db.db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare(`INSERT INTO admin_credits (agent_id, balance, total_added, total_used, updated_at)
+      VALUES (?, ?, ?, 0, unixepoch())
+      ON CONFLICT(agent_id) DO UPDATE SET
+        balance = balance + excluded.balance,
+        total_added = total_added + excluded.total_added,
+        updated_at = unixepoch()`).run(id, n, n);
+    db.prepare('INSERT INTO admin_credit_ledger (agent_id, delta, reason, created_by) VALUES (?, ?, ?, ?)')
+      .run(id, n, String(reason || 'Owner top-up').slice(0, 160), createdBy ? Number(createdBy) : null);
+    db.db.exec('COMMIT');
+  } catch (e) {
+    try { db.db.exec('ROLLBACK'); } catch {}
+    throw e;
+  }
+  return getAdminCredits(id);
+}
+
+// Atomic deduct: only succeeds when balance > 0. Returns false when exhausted.
+function tryDeductAdminCredit(agentId, jobId = null) {
+  const id = Number(agentId);
+  if (!Number.isInteger(id) || id <= 0) return false;
+  db.db.exec('BEGIN IMMEDIATE');
+  try {
+    const res = db.prepare(`UPDATE admin_credits
+      SET balance = balance - 1, total_used = total_used + 1, updated_at = unixepoch()
+      WHERE agent_id = ? AND balance > 0`).run(id);
+    if (res.changes > 0) {
+      db.prepare('INSERT INTO admin_credit_ledger (agent_id, delta, reason, job_id) VALUES (?, -1, ?, ?)')
+        .run(id, 'TG bulk message', jobId ? String(jobId) : null);
+    }
+    db.db.exec('COMMIT');
+    if (res.changes > 0) { touchSnapshot(); return true; }
+    return false;
+  } catch (e) {
+    try { db.db.exec('ROLLBACK'); } catch {}
+    throw e;
+  }
+}
+
+function getAdminCreditLedger(agentId, limit = 50) {
+  const cap = Math.max(1, Math.min(200, Number(limit) || 50));
+  return db.prepare(`SELECT l.id, l.agent_id, a.name AS agent_name, a.email AS agent_email,
+      l.delta, l.reason, l.job_id, l.created_by, l.created_at
+    FROM admin_credit_ledger l LEFT JOIN agents a ON a.id = l.agent_id
+    WHERE (? IS NULL OR l.agent_id = ?)
+    ORDER BY l.id DESC LIMIT ?`).all(
+    agentId ? Number(agentId) : null,
+    agentId ? Number(agentId) : null,
+    cap
+  );
 }
 
 // ------------------------------------------------------- connections
@@ -2022,6 +2135,11 @@ module.exports = {
   countOwners,
   deleteAgent,
   setAgentPhoto,
+  getAdminCredits,
+  listAdminCredits,
+  addAdminCredits,
+  tryDeductAdminCredit,
+  getAdminCreditLedger,
   listConnections,
   countConversations,
   getConnection,

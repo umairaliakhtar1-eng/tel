@@ -369,7 +369,7 @@ function AddForm({ onAdded, onToast }) {
 
 export default function Channels() {
   const { user } = useAuth();
-  const isOwner = user?.role === 'owner';
+  const canManageTelegram = user?.role === 'owner' || user?.role === 'admin';
   const [connections, setConnections] = useState([]);
   const [toast, setToast] = useState(null);
 
@@ -442,7 +442,7 @@ export default function Channels() {
         );
       })}
 
-      {isOwner && <TelegramUserPanel />}
+      {canManageTelegram && <TelegramUserPanel />}
 
       <div className="mt-8 rounded-xl border border-slate-200 bg-white p-4 text-xs leading-relaxed text-slate-500">
         <p className="mb-1 font-semibold text-slate-700">Setup notes</p>

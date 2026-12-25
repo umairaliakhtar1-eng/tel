@@ -46,11 +46,22 @@ export default function Agents() {
   const [role, setRole] = useState('agent');
   const [msg, setMsg] = useState(null);
   const [err, setErr] = useState('');
+  const [credits, setCredits] = useState([]);
+  const [creditTarget, setCreditTarget] = useState('');
+  const [creditAmount, setCreditAmount] = useState('100');
+  const [creditBusy, setCreditBusy] = useState(false);
 
   const load = useCallback(async () => {
     const { agents: list } = await api.agents();
     setAgents(list);
-  }, []);
+    if (isOwner) {
+      try {
+        const r = await api.adminCredits();
+        setCredits(r.admins || []);
+        setCreditTarget((prev) => prev || String((r.admins || [])[0]?.agent_id || ''));
+      } catch { /* ignore */ }
+    }
+  }, [isOwner]);
 
   useEffect(() => {
     load();
@@ -103,6 +114,22 @@ export default function Agents() {
     setAgents((prev) => prev.map((a) => (a.id === agent.id ? agent : a)));
   }
 
+  async function addCredits(e) {
+    e.preventDefault();
+    if (!creditTarget) return;
+    setCreditBusy(true);
+    setErr('');
+    try {
+      await api.adminCreditsAdd({ agent_id: Number(creditTarget), amount: Number(creditAmount) });
+      setMsg(`Credits added: ${creditAmount}`);
+      await load();
+    } catch (e) {
+      setErr(e.message || 'Could not add credits');
+    } finally {
+      setCreditBusy(false);
+    }
+  }
+
   return (
     <div className="h-full overflow-y-auto bg-sky-50 p-6">
       <h1 className="bg-gradient-to-br from-brand to-lemon bg-clip-text text-2xl font-bold text-transparent">
@@ -152,6 +179,22 @@ export default function Agents() {
         {msg && <p className="mt-2 text-sm text-green-600">{msg}</p>}
         {err && <p className="mt-2 text-sm text-brand">{err}</p>}
       </form>
+
+      {isOwner && (
+        <form onSubmit={addCredits} className="mt-4 rounded-xl border border-lemon-soft bg-white p-4 shadow">
+          <h2 className="text-sm font-bold text-slate-800">Telegram sending credits (admins)</h2>
+          <p className="mt-1 text-xs text-slate-500">Owner unlimited hai. Admin ko jitne credits dein, woh utne hi Telegram bulk messages bhej sakega (1 message = 1 credit).</p>
+          <div className="mt-3 grid gap-3 sm:grid-cols-4">
+            <select value={creditTarget} onChange={(e) => setCreditTarget(e.target.value)} className="rounded-lg border border-slate-300 px-3 py-2 text-sm">
+              <option value="">Select admin...</option>
+              {credits.map((c) => <option key={c.agent_id} value={c.agent_id}>{c.name} ({c.balance} left)</option>)}
+            </select>
+            <input type="number" min="1" max="1000000" value={creditAmount} onChange={(e) => setCreditAmount(e.target.value)} className="rounded-lg border border-slate-300 px-3 py-2 text-sm" placeholder="Credits" />
+            <button disabled={creditBusy || !creditTarget} className="rounded-lg bg-gradient-to-br from-brand to-lemon px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">{creditBusy ? 'Adding...' : 'Add credits'}</button>
+            <div className="flex items-center text-xs text-slate-500">{credits.length ? credits.map((c) => `${c.name}: ${c.balance}`).join(' · ') : 'No admin accounts yet.'}</div>
+          </div>
+        </form>
+      )}
 
       <div className="mt-4 overflow-hidden rounded-xl border border-lemon-soft bg-white shadow">
         {agents.map((a) => (

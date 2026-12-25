@@ -810,19 +810,20 @@ router.get('/reports/daily-clients', requireAuth, requireOwner, (req, res) => {
   res.json({ report });
 });
 
-// -------------------------------------- Telegram personal accounts (owner only)
-// Login with phone + OTP (+2FA) using MTProto. Sessions stored encrypted in DB.
-router.get('/telegram-user/config', requireAuth, requireOwner, (_req, res) => {
+// -------------------------------------- Telegram personal accounts (admin+owner)
+// Shared pool: any admin can add/login Telegram accounts via QR or phone + OTP.
+// Sessions stored encrypted in DB.
+router.get('/telegram-user/config', requireAuth, requireAdmin, (_req, res) => {
   res.json({ env_api_configured: !!(config.telegramApiId && config.telegramApiHash) });
 });
 
-router.get('/telegram-user/accounts', requireAuth, requireOwner, (_req, res) => {
+router.get('/telegram-user/accounts', requireAuth, requireAdmin, (_req, res) => {
   res.json({ accounts: tgUser.listAccounts(true) });
 });
 
 // Restore inbox accounts lost on a deploy: either merge a JSON export from a
 // local DB, or pull the missing accounts back out of the R2 snapshot.
-router.post('/telegram-user/import-accounts', requireAuth, requireOwner, async (req, res) => {
+router.post('/telegram-user/import-accounts', requireAuth, requireAdmin, async (req, res) => {
   try {
     const body = req.body || {};
     const result = body.from_r2
@@ -836,7 +837,7 @@ router.post('/telegram-user/import-accounts', requireAuth, requireOwner, async (
   }
 });
 
-router.post('/telegram-user/accounts', requireAuth, requireOwner, (req, res) => {
+router.post('/telegram-user/accounts', requireAuth, requireAdmin, (req, res) => {
   try {
     const account = tgUser.createAccount((req.body || {}).name);
     res.status(201).json({ account });
@@ -845,7 +846,7 @@ router.post('/telegram-user/accounts', requireAuth, requireOwner, (req, res) => 
   }
 });
 
-router.post('/telegram-user/start-login', requireAuth, requireOwner, async (req, res) => {
+router.post('/telegram-user/start-login', requireAuth, requireAdmin, async (req, res) => {
   try {
     const result = await tgUser.startLogin(req.body || {});
     res.json(result);
@@ -854,7 +855,7 @@ router.post('/telegram-user/start-login', requireAuth, requireOwner, async (req,
   }
 });
 
-router.post('/telegram-user/qr-start', requireAuth, requireOwner, async (req, res) => {
+router.post('/telegram-user/qr-start', requireAuth, requireAdmin, async (req, res) => {
   try {
     const result = await tgUser.startQrLogin(req.body || {});
     res.json(result);
@@ -863,7 +864,7 @@ router.post('/telegram-user/qr-start', requireAuth, requireOwner, async (req, re
   }
 });
 
-router.post('/telegram-user/qr-cancel', requireAuth, requireOwner, async (req, res) => {
+router.post('/telegram-user/qr-cancel', requireAuth, requireAdmin, async (req, res) => {
   try {
     const result = await tgUser.cancelQrLogin(req.body || {});
     res.json(result);
@@ -872,7 +873,7 @@ router.post('/telegram-user/qr-cancel', requireAuth, requireOwner, async (req, r
   }
 });
 
-router.post('/telegram-user/resend-code', requireAuth, requireOwner, async (req, res) => {
+router.post('/telegram-user/resend-code', requireAuth, requireAdmin, async (req, res) => {
   try {
     const result = await tgUser.resendCode(req.body || {});
     res.json(result);
@@ -881,7 +882,7 @@ router.post('/telegram-user/resend-code', requireAuth, requireOwner, async (req,
   }
 });
 
-router.post('/telegram-user/confirm-code', requireAuth, requireOwner, async (req, res) => {
+router.post('/telegram-user/confirm-code', requireAuth, requireAdmin, async (req, res) => {
   try {
     const result = await tgUser.confirmCode(req.body || {});
     res.json({ ok: true, account: result });
@@ -890,7 +891,7 @@ router.post('/telegram-user/confirm-code', requireAuth, requireOwner, async (req
   }
 });
 
-router.post('/telegram-user/confirm-password', requireAuth, requireOwner, async (req, res) => {
+router.post('/telegram-user/confirm-password', requireAuth, requireAdmin, async (req, res) => {
   try {
     const result = await tgUser.confirmPassword(req.body || {});
     res.json({ ok: true, account: result });
@@ -899,7 +900,7 @@ router.post('/telegram-user/confirm-password', requireAuth, requireOwner, async 
   }
 });
 
-router.post('/telegram-user/accounts/:id/connect', requireAuth, requireOwner, async (req, res) => {
+router.post('/telegram-user/accounts/:id/connect', requireAuth, requireAdmin, async (req, res) => {
   try {
     const account = await tgUser.connectSaved(req.params.id);
     res.json({ ok: true, account });
@@ -908,7 +909,7 @@ router.post('/telegram-user/accounts/:id/connect', requireAuth, requireOwner, as
   }
 });
 
-router.post('/telegram-user/accounts/:id/logout', requireAuth, requireOwner, async (req, res) => {
+router.post('/telegram-user/accounts/:id/logout', requireAuth, requireAdmin, async (req, res) => {
   try {
     await tgUser.logout(req.params.id);
     res.json({ ok: true });
@@ -917,7 +918,7 @@ router.post('/telegram-user/accounts/:id/logout', requireAuth, requireOwner, asy
   }
 });
 
-router.delete('/telegram-user/accounts/:id', requireAuth, requireOwner, async (req, res) => {
+router.delete('/telegram-user/accounts/:id', requireAuth, requireAdmin, async (req, res) => {
   try {
     await tgUser.removeAccount(req.params.id);
     res.json({ ok: true });
@@ -926,54 +927,61 @@ router.delete('/telegram-user/accounts/:id', requireAuth, requireOwner, async (r
   }
 });
 
-// ----------------------------------- Telegram personal bulk sender (owner only)
-// Sends from the logged-in personal accounts with delay, media, per-account cap,
-// CSV/TXT contact import and a saved live log.
-router.get('/tg-bulk/status', requireAuth, requireOwner, (_req, res) => {
-  res.json(tgBulk.getStatus());
+// ----------------------------------- Telegram personal bulk sender (admin+owner)
+// Sends from the shared pool of logged-in personal accounts. Admin jobs consume
+// 1 credit per successful message from that admin's owner-granted balance;
+// owner jobs are unlimited.
+const statusForAgent = (req) => tgBulk.getStatus({
+  agentId: req.agent.id,
+  isOwner: req.agent.role === 'owner',
+});
+const billingAgentId = (req) => (req.agent.role === 'owner' ? null : req.agent.id);
+
+router.get('/tg-bulk/status', requireAuth, requireAdmin, (req, res) => {
+  res.json(statusForAgent(req));
 });
 
 // Multiple campaign setups + sequential safe queue
-router.get('/tg-bulk/campaigns', requireAuth, requireOwner, (_req, res) => {
+router.get('/tg-bulk/campaigns', requireAuth, requireAdmin, (_req, res) => {
   res.json({ campaigns: tgBulk.listCampaigns() });
 });
 
-router.post('/tg-bulk/campaigns', requireAuth, requireOwner, (req, res) => {
+router.post('/tg-bulk/campaigns', requireAuth, requireAdmin, (req, res) => {
   try {
-    const campaign = tgBulk.saveCampaign(req.body || {});
+    const campaign = tgBulk.saveCampaign(req.body || {}, billingAgentId(req));
     res.status(201).json({ campaign });
   } catch (e) {
     res.status(e.status || 400).json({ error: e.message || 'Could not save campaign' });
   }
 });
 
-router.post('/tg-bulk/campaigns/:id/duplicate', requireAuth, requireOwner, (req, res) => {
-  const campaign = tgBulk.duplicateCampaign(req.params.id);
+router.post('/tg-bulk/campaigns/:id/duplicate', requireAuth, requireAdmin, (req, res) => {
+  const campaign = tgBulk.duplicateCampaign(req.params.id, billingAgentId(req));
   if (!campaign) return res.status(404).json({ error: 'Campaign not found' });
   res.status(201).json({ campaign });
 });
 
-router.post('/tg-bulk/campaigns/:id/queue', requireAuth, requireOwner, (req, res) => {
+router.post('/tg-bulk/campaigns/:id/queue', requireAuth, requireAdmin, (req, res) => {
   try {
     const campaign = tgBulk.queueCampaign(req.params.id, { front: !!(req.body || {}).front });
-    res.json({ campaign, status: tgBulk.getStatus() });
+    res.json({ campaign, status: statusForAgent(req) });
   } catch (e) {
     res.status(e.status || 400).json({ error: e.message || 'Could not queue campaign' });
   }
 });
 
-router.post('/tg-bulk/campaigns/:id/dequeue', requireAuth, requireOwner, (req, res) => {
+router.post('/tg-bulk/campaigns/:id/dequeue', requireAuth, requireAdmin, (req, res) => {
   const campaign = tgBulk.dequeueCampaign(req.params.id);
   if (!campaign) return res.status(404).json({ error: 'Campaign not found' });
-  res.json({ campaign, status: tgBulk.getStatus() });
+  res.json({ campaign, status: statusForAgent(req) });
 });
 
-router.post('/tg-bulk/queue/cancel', requireAuth, requireOwner, (_req, res) => {
+router.post('/tg-bulk/queue/cancel', requireAuth, requireAdmin, (req, res) => {
   const cancelled = tgBulk.cancelQueue();
-  res.json({ ok: true, cancelled, status: tgBulk.getStatus() });
+  res.json({ ok: true, cancelled, status: statusForAgent(req) });
 });
 
-router.delete('/tg-bulk/campaigns/:id', requireAuth, requireOwner, (req, res) => {
+router.delete('/tg-bulk/campaigns/:id', requireAuth, requireAdmin, (req, res) => {
   try {
     const ok = tgBulk.deleteCampaign(req.params.id);
     if (!ok) return res.status(404).json({ error: 'Campaign not found' });
@@ -983,7 +991,7 @@ router.delete('/tg-bulk/campaigns/:id', requireAuth, requireOwner, (req, res) =>
   }
 });
 
-router.post('/tg-bulk/start', requireAuth, requireOwner, async (req, res) => {
+router.post('/tg-bulk/start', requireAuth, requireAdmin, async (req, res) => {
   try {
     const body = req.body || {};
     const job = await tgBulk.startBulk({
@@ -995,6 +1003,7 @@ router.post('/tg-bulk/start', requireAuth, requireOwner, async (req, res) => {
       limitPerAccount: body.limit_per_account,
       mediaUrl: body.media_url,
       mediaType: body.media_type,
+      createdBy: billingAgentId(req),
     });
     res.status(202).json({ job });
   } catch (e) {
@@ -1002,17 +1011,17 @@ router.post('/tg-bulk/start', requireAuth, requireOwner, async (req, res) => {
   }
 });
 
-router.get('/tg-bulk/jobs', requireAuth, requireOwner, (_req, res) => {
+router.get('/tg-bulk/jobs', requireAuth, requireAdmin, (_req, res) => {
   res.json({ jobs: tgBulk.listJobs() });
 });
 
-router.get('/tg-bulk/jobs/:id', requireAuth, requireOwner, (req, res) => {
+router.get('/tg-bulk/jobs/:id', requireAuth, requireAdmin, (req, res) => {
   const job = tgBulk.getJob(req.params.id);
   if (!job) return res.status(404).json({ error: 'Send job not found' });
   res.json({ job });
 });
 
-router.get('/tg-bulk/jobs/:id/csv', requireAuth, requireOwner, (req, res) => {
+router.get('/tg-bulk/jobs/:id/csv', requireAuth, requireAdmin, (req, res) => {
   const csv = tgBulk.csvForJob(req.params.id);
   if (!csv) return res.status(404).json({ error: 'Send job not found' });
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');
@@ -1020,13 +1029,13 @@ router.get('/tg-bulk/jobs/:id/csv', requireAuth, requireOwner, (req, res) => {
   res.send(csv);
 });
 
-router.post('/tg-bulk/jobs/:id/pause', requireAuth, requireOwner, (req, res) => {
+router.post('/tg-bulk/jobs/:id/pause', requireAuth, requireAdmin, (req, res) => {
   const job = tgBulk.pauseJob(req.params.id);
   if (!job) return res.status(404).json({ error: 'Send job not found' });
   res.json({ job });
 });
 
-router.post('/tg-bulk/jobs/:id/resume', requireAuth, requireOwner, (req, res) => {
+router.post('/tg-bulk/jobs/:id/resume', requireAuth, requireAdmin, (req, res) => {
   try {
     const job = tgBulk.resumeJob(req.params.id);
     if (!job) return res.status(404).json({ error: 'Send job not found' });
@@ -1036,13 +1045,13 @@ router.post('/tg-bulk/jobs/:id/resume', requireAuth, requireOwner, (req, res) =>
   }
 });
 
-router.post('/tg-bulk/jobs/:id/cancel', requireAuth, requireOwner, (req, res) => {
+router.post('/tg-bulk/jobs/:id/cancel', requireAuth, requireAdmin, (req, res) => {
   const job = tgBulk.cancelJob(req.params.id);
   if (!job) return res.status(404).json({ error: 'Send job not found' });
   res.json({ job });
 });
 
-router.delete('/tg-bulk/jobs/:id', requireAuth, requireOwner, (req, res) => {
+router.delete('/tg-bulk/jobs/:id', requireAuth, requireAdmin, (req, res) => {
   try {
     const ok = tgBulk.deleteJob(req.params.id);
     if (!ok) return res.status(404).json({ error: 'Send job not found' });
@@ -1050,6 +1059,30 @@ router.delete('/tg-bulk/jobs/:id', requireAuth, requireOwner, (req, res) => {
   } catch (e) {
     res.status(e.status || 400).json({ error: e.message || 'Could not delete log' });
   }
+});
+
+// ------------------------------------------ Admin TG sending credits (owner)
+// Owner grants message credits to any admin; each successful Telegram bulk
+// message sent by that admin deducts 1 credit.
+router.get('/admin-credits', requireAuth, requireOwner, (_req, res) => {
+  res.json({ admins: db.listAdminCredits(), ledger: db.getAdminCreditLedger(null, 50) });
+});
+
+router.post('/admin-credits/add', requireAuth, requireOwner, (req, res) => {
+  try {
+    const body = req.body || {};
+    const credits = db.addAdminCredits(body.agent_id, body.amount, req.agent.id, body.reason);
+    res.json({ ok: true, credits });
+  } catch (e) {
+    res.status(e.status || 400).json({ error: e.message || 'Could not add balance' });
+  }
+});
+
+router.get('/admin-credits/ledger', requireAuth, requireAdmin, (req, res) => {
+  const agentId = req.agent.role === 'owner'
+    ? (req.query.agent_id ? Number(req.query.agent_id) : null)
+    : req.agent.id;
+  res.json({ ledger: db.getAdminCreditLedger(agentId, req.query.limit) });
 });
 
 // ------------------------------------------ WhatsApp Web QR (owner only)

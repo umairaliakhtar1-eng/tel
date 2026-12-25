@@ -51,7 +51,7 @@ export default function App() {
         <Route path="/my-chats" element={<MyChats />} />
         <Route path="/agents" element={<StaffOnly><Agents /></StaffOnly>} />
         <Route path="/channels" element={<StaffOnly><Channels /></StaffOnly>} />
-        <Route path="/tg-bulk" element={<OwnerOnly><TgBulk /></OwnerOnly>} />
+        <Route path="/tg-bulk" element={<StaffOnly><TgBulk /></StaffOnly>} />
         <Route path="/reports" element={<OwnerOnly><Reports /></OwnerOnly>} />
 
         <Route path="/knowledge-base" element={<OwnerOnly><KnowledgeBase /></OwnerOnly>} />

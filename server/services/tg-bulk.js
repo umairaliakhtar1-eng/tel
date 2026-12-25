@@ -22,7 +22,7 @@ function envInt(name, fallback) {
 }
 
 const MAX_CONTACTS = envInt('TG_BULK_MAX_CONTACTS', 500);
-const MIN_DELAY_MS = envInt('TG_BULK_MIN_DELAY_MS', 5000);
+const MIN_DELAY_MS = envInt('TG_BULK_MIN_DELAY_MS', 1000);
 const MAX_DELAY_MS = envInt('TG_BULK_MAX_DELAY_MS', 300000);
 const DEFAULT_DELAY_MS = envInt('TG_BULK_DEFAULT_DELAY_MS', 15000);
 const HOURLY_CAP = envInt('TG_BULK_HOURLY_CAP', 30);
@@ -302,6 +302,7 @@ function jobFromRow(row, withResults = false) {
     invalid: row.invalid,
     pause_reason: row.pause_reason || null,
     last_error: row.last_error || null,
+    created_by: row.created_by || null,
     created_at: row.created_at,
     started_at: row.started_at,
     finished_at: row.finished_at || null,
@@ -433,44 +434,62 @@ async function runJob(job) {
   try {
     const connectedClients = new Map();
     const sidelined = new Map(); // connection_id -> reason (skip rest of this pass)
-    for (const item of job.results) {
+
+    while (true) {
       while (job.status === 'paused' && !job.cancel_requested) await sleep(250);
-      if (job.cancel_requested || job.status === 'cancelling') break;
-      if (item.status !== 'pending') continue;
+      if (job.cancel_requested || job.status === 'cancelling' || job.status !== 'running') break;
 
-      const cid = Number(item.connection_id);
-      if (sidelined.has(cid)) continue;
+      // Build one wave: first pending item per available account (parallel across accounts).
+      const usedInWave = new Set();
+      const wave = [];
+      for (const item of job.results) {
+        if (item.status !== 'pending') continue;
+        const cid = Number(item.connection_id);
+        if (!cid || usedInWave.has(cid) || sidelined.has(cid)) continue;
 
-      const acc = tgUser.listAccounts().find((a) => a.id === cid);
-      const name = acc?.name || item.connection_name || `Account ${cid}`;
-
-      // Re-check caps before every send (hour/day boundary or cooldown may hit mid-job).
-      // A blocked account is sidelined for this pass, not the whole campaign.
-      const reason = quotaMessage(getQuota(cid), name);
-      if (reason) {
-        sidelined.set(cid, reason);
-        emit({ job_id: job.id, sidelined_account: cid });
-        continue;
-      }
-
-      let client = connectedClients.get(cid);
-      if (!client || !client.connected) {
-        client = tgUser.getClient(cid);
-        if (!client) {
-          sidelined.set(cid, `"${name}" abhi connected nahi hai. Channels me dobara connect karein.`);
+        const acc = tgUser.listAccounts().find((a) => a.id === cid);
+        const name = acc?.name || item.connection_name || `Account ${cid}`;
+        const reason = quotaMessage(getQuota(cid), name);
+        if (reason) {
+          sidelined.set(cid, reason);
           emit({ job_id: job.id, sidelined_account: cid });
           continue;
         }
-        connectedClients.set(cid, client);
+
+        let client = connectedClients.get(cid);
+        if (!client || !client.connected) {
+          client = tgUser.getClient(cid);
+          if (!client) {
+            sidelined.set(cid, `"${name}" abhi connected nahi hai. Channels me dobara connect karein.`);
+            emit({ job_id: job.id, sidelined_account: cid });
+            continue;
+          }
+          connectedClients.set(cid, client);
+        }
+
+        usedInWave.add(cid);
+        wave.push({ item, client, cid, name });
       }
 
-      if (job.cancel_requested || job.status === 'cancelled') break;
+      if (!wave.length) break;
 
-      try {
+      // Admin balance gate: only send as many messages as credits available.
+      let sendWave = wave;
+      if (job.created_by) {
+        const balance = Math.max(0, Number(db.getAdminCredits(job.created_by).balance) || 0);
+        if (balance <= 0) {
+          pauseJobWithReason(job, 'Balance khatam ho gaya — owner se Telegram sending credits add karwayein, phir Resume karein.');
+          break;
+        }
+        if (sendWave.length > balance) sendWave = sendWave.slice(0, balance);
+      }
+
+      // Send this wave in parallel (one message per account at the same time).
+      const outcomes = await Promise.allSettled(sendWave.map(async ({ item, client, cid, name }) => {
+        if (job.cancel_requested || job.status === 'cancelled') return { item, cancelled: true };
         const peer = await getPeer(client, item.number, item.name);
-        if (job.cancel_requested || job.status === 'cancelled') break;
+        if (job.cancel_requested || job.status === 'cancelled') return { item, cancelled: true };
         const caption = personalize(job.text, item.name);
-        // MTProto rejects SendMedia with an empty caption for some media types.
         const shortCaption = (job.media ? caption.slice(0, MAX_CAPTION_CHARS).trimEnd() : caption)
           || (job.media ? '📎' : '');
         let result;
@@ -483,32 +502,50 @@ async function runJob(job) {
         } else {
           result = await client.sendMessage(peer, { message: shortCaption });
         }
-        item.status = 'sent';
-        item.message_id = String(result?.id ?? (Array.isArray(result) ? result[0]?.id : '') ?? '') || null;
-        item.sent_at = nowSec();
-        item.error = null;
-        job.sent += 1;
-        job.pending = Math.max(0, job.pending - 1);
-        persistResult(job, item);
-        recordSent(cid);
-        persistJobStats(job);
-        emit({ job_id: job.id, sent_to: item.number });
-      } catch (err) {
-        const sidelineReason = handleSendError(job, item, name, err);
-        if (sidelineReason) {
-          sidelined.set(cid, sidelineReason);
-          emit({ job_id: job.id, sidelined_account: cid });
+        return { item, cid, name, result };
+      }));
+
+      let sentThisWave = 0;
+      let creditExhausted = false;
+      for (let i = 0; i < outcomes.length; i++) {
+        const outcome = outcomes[i];
+        const ctx = sendWave[i];
+        if (outcome.status === 'fulfilled') {
+          const v = outcome.value;
+          if (v && v.cancelled) continue;
+          const { item, cid, result } = v;
+          item.status = 'sent';
+          item.message_id = String(result?.id ?? (Array.isArray(result) ? result[0]?.id : '') ?? '') || null;
+          item.sent_at = nowSec();
+          item.error = null;
+          job.sent += 1;
+          job.pending = Math.max(0, job.pending - 1);
+          persistResult(job, item);
+          recordSent(cid);
+          sentThisWave += 1;
+          if (job.created_by && !db.tryDeductAdminCredit(job.created_by, job.id)) {
+            creditExhausted = true;
+          }
+          emit({ job_id: job.id, sent_to: item.number });
+        } else {
+          const sidelineReason = handleSendError(job, ctx.item, ctx.name, outcome.reason);
+          if (sidelineReason) {
+            sidelined.set(ctx.cid, sidelineReason);
+            emit({ job_id: job.id, sidelined_account: ctx.cid });
+          }
         }
-        persistJobStats(job);
       }
 
+      if (sentThisWave > 0) persistJobStats(job);
+      if (creditExhausted) {
+        pauseJobWithReason(job, 'Balance khatam ho gaya — owner se Telegram sending credits add karwayein, phir Resume karein.');
+        break;
+      }
       if (job.cancel_requested || job.status === 'paused' || job.status === 'cancelling') continue;
 
       const morePending = job.results.some((r) => r.status === 'pending');
-      if (morePending && job.sent > 0 && job.sent % BREAK_EVERY === 0) {
-        await waitWithCancel(job, Math.round(BREAK_MS * (0.8 + Math.random() * 0.4)));
-      }
-      if (job.cancel_requested || job.status === 'paused') continue;
+      if (!morePending) break;
+      // Respect configured delay between waves (all accounts sent in parallel each wave).
       if (morePending) await waitWithCancel(job, jitter(job.delay_ms));
     }
 
@@ -559,7 +596,16 @@ async function startBulk({
   limitPerAccount,
   mediaUrl,
   mediaType,
+  createdBy = null,
 } = {}) {
+  const chargedAgentId = createdBy ? Number(createdBy) : null;
+  if (chargedAgentId) {
+    const credits = db.getAdminCredits(chargedAgentId);
+    if (credits.balance <= 0) {
+      const err = new Error('Aapke paas Telegram sending credits nahi hain. Owner se balance add karwayein.');
+      err.status = 402; throw err;
+    }
+  }
   const active = getActiveJob();
   if (active) {
     const err = new Error('Ek bulk send pehle se chal raha hai / paused hai. Pehle uska Resume ya Cancel karein.');
@@ -674,6 +720,7 @@ async function startBulk({
     default_country_code: cc,
     pause_reason: null,
     last_error: null,
+    created_by: chargedAgentId,
     created_at: ts,
     started_at: ts,
     finished_at: null,
@@ -700,12 +747,12 @@ async function startBulk({
     db.db.prepare(`INSERT INTO tg_user_bulk_jobs
       (id, status, account_ids, account_names, delay_ms, limit_per_account, message_preview,
        message_text, media_url, media_type, default_country_code, total, sent, failed, pending, invalid,
-       created_at, started_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+       created_by, created_at, started_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
       job.id, job.status, JSON.stringify(job.account_ids), JSON.stringify(job.account_names),
       job.delay_ms, job.limit_per_account, job.message_preview, job.text, job.media_url, job.media_type,
       job.default_country_code, job.total, job.sent, job.failed, job.pending, job.invalid,
-      job.created_at, job.started_at
+      job.created_by, job.created_at, job.started_at
     );
     const insertLog = db.db.prepare(`INSERT INTO tg_user_bulk_log
       (job_id, seq, connection_id, connection_name, number, name, status, error, created_at)
@@ -738,7 +785,7 @@ function listJobs(limit = 25) {
     .map((r) => jobFromRow(r, false));
 }
 
-function getStatus() {
+function getStatus({ agentId = null, isOwner = true } = {}) {
   const accounts = tgUser.listAccounts().map((a) => ({ ...a, quota: getQuota(a.id) }));
   const active = getActiveJob();
   return {
@@ -747,6 +794,8 @@ function getStatus() {
     jobs: listJobs(10),
     campaigns: listCampaigns(),
     limits: LIMITS,
+    // Owner is unlimited; admins see their remaining message credits.
+    credits: isOwner ? null : db.getAdminCredits(agentId),
   };
 }
 
@@ -912,6 +961,7 @@ function campaignFromRow(r) {
     last_job_id: r.last_job_id || null,
     last_error: r.last_error || null,
     run_count: r.run_count || 0,
+    created_by: r.created_by || null,
     created_at: r.created_at,
     updated_at: r.updated_at,
   };
@@ -927,7 +977,7 @@ function getCampaign(id) {
   return campaignFromRow(db.db.prepare('SELECT * FROM tg_user_bulk_campaigns WHERE id = ?').get(String(id)));
 }
 
-function saveCampaign(body = {}) {
+function saveCampaign(body = {}, createdBy = null) {
   const existing = body.id ? db.db.prepare('SELECT * FROM tg_user_bulk_campaigns WHERE id = ?').get(String(body.id)) : null;
   if (body.id && !existing) {
     const err = new Error('Campaign setup not found'); err.status = 404; throw err;
@@ -964,10 +1014,10 @@ function saveCampaign(body = {}) {
   } else {
     db.db.prepare(`INSERT INTO tg_user_bulk_campaigns
       (id, name, status, account_ids, numbers_text, message_text, media_url, media_type,
-       delay_ms, limit_per_account, default_country_code, queue_order, created_at, updated_at)
-      VALUES (?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`).run(
+       delay_ms, limit_per_account, default_country_code, queue_order, created_by, created_at, updated_at)
+      VALUES (?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`).run(
       id, name, JSON.stringify(accountIds), numbersText, messageText, mediaUrl, mediaType,
-      delayMs, limitPerAccount, cc, ts, ts
+      delayMs, limitPerAccount, cc, createdBy ? Number(createdBy) : null, ts, ts
     );
   }
   dbSnapshot.requestSnapshot();
@@ -975,7 +1025,7 @@ function saveCampaign(body = {}) {
   return getCampaign(id);
 }
 
-function duplicateCampaign(id) {
+function duplicateCampaign(id, createdBy = null) {
   const src = getCampaign(id);
   if (!src) return null;
   return saveCampaign({
@@ -988,7 +1038,7 @@ function duplicateCampaign(id) {
     delay_seconds: src.delay_ms / 1000,
     limit_per_account: src.limit_per_account,
     default_country_code: src.default_country_code,
-  });
+  }, createdBy);
 }
 
 function deleteCampaign(id) {
@@ -1030,6 +1080,7 @@ async function pumpQueue() {
       limitPerAccount: next.limit_per_account,
       mediaUrl: next.media_url,
       mediaType: next.media_type,
+      createdBy: next.created_by || null,
     });
     db.db.prepare("UPDATE tg_user_bulk_campaigns SET status = 'running', last_job_id = ?, last_error = NULL, run_count = run_count + 1, queue_order = 0, updated_at = ? WHERE id = ?")
       .run(job.id, nowSec(), next.id);
