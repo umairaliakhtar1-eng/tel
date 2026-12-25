@@ -3,10 +3,13 @@ import { api } from '../api';
 
 export default function TelegramUserPanel() {
   const [accounts, setAccounts] = useState([]);
+  const [apiApps, setApiApps] = useState([]);
+  const [selectedAppId, setSelectedAppId] = useState('');
+  const [newAppLabel, setNewAppLabel] = useState('');
+  const [newApiId, setNewApiId] = useState('');
+  const [newApiHash, setNewApiHash] = useState('');
   const [name, setName] = useState('');
   const [phone, setPhone] = useState('');
-  const [apiId, setApiId] = useState('');
-  const [apiHash, setApiHash] = useState('');
   const [code, setCode] = useState('');
   const [password, setPassword] = useState('');
   const [activeId, setActiveId] = useState(null);
@@ -61,7 +64,12 @@ export default function TelegramUserPanel() {
   useEffect(() => {
     api
       .tgUserConfig()
-      .then((r) => setEnvApiConfigured(!!r.env_api_configured))
+      .then((r) => {
+        setEnvApiConfigured(!!r.env_api_configured);
+        const apps = r.apps || [];
+        setApiApps(apps);
+        setSelectedAppId((prev) => prev || apps[0]?.id || '');
+      })
       .catch(() => {});
   }, []);
 
@@ -73,16 +81,60 @@ export default function TelegramUserPanel() {
     return () => clearInterval(t);
   }, [phase, load]);
 
+  async function saveApiApp(e) {
+    e.preventDefault();
+    setBusy(true);
+    setMsg(null);
+    try {
+      const r = await api.tgUserCreateApiApp({
+        label: newAppLabel.trim() || undefined,
+        api_id: newApiId.trim(),
+        api_hash: newApiHash.trim(),
+      });
+      const apps = r.apps || [];
+      setApiApps(apps);
+      setSelectedAppId(r.app?.id || apps[0]?.id || '');
+      setNewAppLabel('');
+      setNewApiId('');
+      setNewApiHash('');
+      setMsg({ ok: true, text: `API app saved: ${r.app?.label || 'saved'}.` });
+    } catch (err) {
+      setMsg({ ok: false, text: err.message });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function removeApiApp(id) {
+    if (!window.confirm('Remove this API app? Existing logged-in accounts will still work if their config is saved.')) return;
+    setBusy(true);
+    setMsg(null);
+    try {
+      const r = await api.tgUserDeleteApiApp(id);
+      const apps = r.apps || [];
+      setApiApps(apps);
+      setSelectedAppId((prev) => (prev === id ? (apps[0]?.id || '') : prev));
+      setMsg({ ok: true, text: 'API app removed.' });
+    } catch (err) {
+      setMsg({ ok: false, text: err.message });
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function startLogin(e) {
     e.preventDefault();
+    if (!selectedAppId && !envApiConfigured) {
+      setMsg({ ok: false, text: 'Pehle Telegram API app select karein (ya naya API app add karein).' });
+      return;
+    }
     setBusy(true);
     setMsg(null);
     try {
       const r = await api.tgUserStartLogin({
         name: name.trim() || undefined,
         phone: phone.trim(),
-        api_id: apiId.trim() || undefined,
-        api_hash: apiHash.trim() || undefined,
+        api_app_id: selectedAppId || undefined,
       });
       setActiveId(r.id);
       setPhase('code_sent');
@@ -100,13 +152,16 @@ export default function TelegramUserPanel() {
 
   async function startQr(e) {
     e.preventDefault();
+    if (!selectedAppId && !envApiConfigured) {
+      setMsg({ ok: false, text: 'Pehle Telegram API app select karein (ya naya API app add karein).' });
+      return;
+    }
     setBusy(true);
     setMsg(null);
     try {
       const r = await api.tgUserQrStart({
         name: name.trim() || undefined,
-        api_id: apiId.trim() || undefined,
-        api_hash: apiHash.trim() || undefined,
+        api_app_id: selectedAppId || undefined,
       });
       setActiveId(r.id);
       setQrUrl(r.qr_data_url || '');
@@ -297,6 +352,57 @@ export default function TelegramUserPanel() {
         </div>
       )}
 
+      <div className="mt-4 rounded-lg border border-slate-200 bg-slate-50 p-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <p className="text-xs font-semibold text-slate-700">Telegram API apps (multiple)</p>
+            <p className="text-[11px] text-slate-500">Har account ke liye app select karein. Naya API ID/Hash add hoga to list me save ho jayega.</p>
+          </div>
+        </div>
+        <form onSubmit={saveApiApp} className="mt-2 grid grid-cols-1 gap-2 md:grid-cols-4">
+          <input
+            className="rounded-lg border border-slate-200 px-3 py-2 text-sm"
+            value={newAppLabel}
+            onChange={(e) => setNewAppLabel(e.target.value)}
+            placeholder="Label (optional)"
+          />
+          <input
+            className="rounded-lg border border-slate-200 px-3 py-2 text-sm"
+            value={newApiId}
+            onChange={(e) => setNewApiId(e.target.value)}
+            placeholder="API ID"
+            inputMode="numeric"
+          />
+          <input
+            className="rounded-lg border border-slate-200 px-3 py-2 text-sm"
+            value={newApiHash}
+            onChange={(e) => setNewApiHash(e.target.value)}
+            placeholder="API Hash"
+          />
+          <button
+            disabled={busy || !newApiId.trim() || !newApiHash.trim()}
+            className="rounded-lg border border-brand bg-white px-3 py-2 text-sm font-semibold text-brand hover:bg-brand-soft disabled:opacity-50"
+          >
+            Add API app
+          </button>
+        </form>
+        {apiApps.length ? (
+          <div className="mt-2 flex flex-wrap gap-2">
+            {apiApps.map((app) => (
+              <span key={app.id} className={`inline-flex items-center gap-2 rounded-full border px-2 py-1 text-[11px] ${selectedAppId === app.id ? 'border-brand bg-brand-soft text-brand' : 'border-slate-200 bg-white text-slate-600'}`}>
+                <button type="button" onClick={() => setSelectedAppId(app.id)} className="font-semibold" title={`Use ${app.label}`}>
+                  {app.label} · {app.api_id}
+                </button>
+                <span className="text-slate-400">{app.api_hash_masked}</span>
+                <button type="button" onClick={() => removeApiApp(app.id)} className="text-red-500 hover:text-red-700" title="Remove API app">×</button>
+              </span>
+            ))}
+          </div>
+        ) : (
+          <p className="mt-2 text-[11px] text-slate-500">Abhi koi saved API app nahi. Upar API ID/Hash add karein.</p>
+        )}
+      </div>
+
       <div className="mt-4 inline-flex rounded-lg border border-slate-200 bg-slate-50 p-1">
         {[
           ['qr', 'QR Scan Login'],
@@ -340,35 +446,33 @@ export default function TelegramUserPanel() {
             />
           </label>
         )}
-        <label className="block">
-          <span className="mb-1 block text-xs font-medium text-slate-600">API ID (my.telegram.org)</span>
-          <input
+        <label className="block md:col-span-2">
+          <span className="mb-1 block text-xs font-medium text-slate-600">Use Telegram API app for this login</span>
+          <select
             className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
-            value={apiId}
-            onChange={(e) => setApiId(e.target.value)}
-            placeholder="123456"
-          />
-        </label>
-        <label className="block">
-          <span className="mb-1 block text-xs font-medium text-slate-600">API Hash</span>
-          <input
-            className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
-            value={apiHash}
-            onChange={(e) => setApiHash(e.target.value)}
-            placeholder="abcdef..."
-          />
+            value={selectedAppId}
+            onChange={(e) => setSelectedAppId(e.target.value)}
+          >
+            <option value="">{envApiConfigured ? 'Use server default (env) API app' : 'Select API app...'}</option>
+            {apiApps.map((app) => (
+              <option key={app.id} value={app.id}>{app.label} — API ID {app.api_id}</option>
+            ))}
+          </select>
+          <span className="mt-1 block text-[11px] text-slate-500">
+            {envApiConfigured
+              ? 'Env default configured hai, lekin aap upar se specific app select kar sakte hain.'
+              : 'Har account login se pehle app select karna zaroori hai.'}
+          </span>
         </label>
         <div className="md:col-span-2 flex flex-wrap items-center gap-2">
           <button
-            disabled={busy}
+            disabled={busy || (!selectedAppId && !envApiConfigured)}
             className="rounded-lg bg-gradient-to-br from-brand to-lemon px-4 py-2 text-sm font-semibold text-white disabled:opacity-50"
           >
             {busy ? 'Please wait...' : loginMode === 'qr' ? 'Generate QR Code' : 'Send OTP'}
           </button>
           <span className="text-xs text-slate-500">
-            {envApiConfigured
-              ? 'Server par TELEGRAM_API_ID / TELEGRAM_API_HASH configured hai — ye fields khali chhor kar login karein.'
-              : 'API ID/Hash yahan dal dein (my.telegram.org → API Development Tools), ya server env me TELEGRAM_API_ID / TELEGRAM_API_HASH set karein.'}
+            Selected app is account par save ho jayegi; baad me reconnect isi app se hoga.
           </span>
         </div>
       </form>
@@ -499,6 +603,7 @@ export default function TelegramUserPanel() {
                 <div className="text-xs text-slate-500">
                   {a.phone || a.me?.phone || (a.needs_password ? 'Phone dikhega 2FA complete hone ke baad' : 'No phone')}
                   {a.me?.username ? ` · @${a.me.username}` : ''}
+                  {(a.api_app_label || a.api_id) ? ` · API: ${a.api_app_label || `ID ${a.api_id}`}${a.api_id ? ` (${a.api_id})` : ''}` : ''}
                   {a.last_error ? ` · Error: ${a.last_error}` : ''}
                 </div>
                 {a.needs_password && <AccountTwoFa account={a} onDone={load} />}

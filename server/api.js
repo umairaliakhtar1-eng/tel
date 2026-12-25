@@ -814,7 +814,29 @@ router.get('/reports/daily-clients', requireAuth, requireOwner, (req, res) => {
 // Shared pool: any admin can add/login Telegram accounts via QR or phone + OTP.
 // Sessions stored encrypted in DB.
 router.get('/telegram-user/config', requireAuth, requireAdmin, (_req, res) => {
-  res.json({ env_api_configured: !!(config.telegramApiId && config.telegramApiHash) });
+  res.json({
+    env_api_configured: !!(config.telegramApiId && config.telegramApiHash),
+    apps: tgUser.listApiApps(),
+  });
+});
+
+router.get('/telegram-user/api-apps', requireAuth, requireAdmin, (_req, res) => {
+  res.json({ apps: tgUser.listApiApps() });
+});
+
+router.post('/telegram-user/api-apps', requireAuth, requireAdmin, (req, res) => {
+  try {
+    const app = tgUser.createApiApp(req.body || {});
+    res.status(201).json({ app, apps: tgUser.listApiApps() });
+  } catch (e) {
+    res.status(e.status || 400).json({ error: e.message || 'Could not save API app' });
+  }
+});
+
+router.delete('/telegram-user/api-apps/:id', requireAuth, requireAdmin, (req, res) => {
+  const ok = tgUser.deleteApiApp(req.params.id);
+  if (!ok) return res.status(404).json({ error: 'API app not found' });
+  res.json({ ok: true, apps: tgUser.listApiApps() });
 });
 
 router.get('/telegram-user/accounts', requireAuth, requireAdmin, (_req, res) => {

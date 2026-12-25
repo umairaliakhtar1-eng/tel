@@ -10,8 +10,95 @@ const { broadcast } = require('../realtime');
 const { saveUpload } = require('./uploads');
 
 const CHANNEL = 'telegram_user';
+const API_APPS_KEY = 'telegram_api_apps';
 
 function nowSec() { return Math.floor(Date.now() / 1000); }
+
+function maskSecret(value) {
+  const s = String(value || '').trim();
+  if (!s) return '';
+  if (s.length <= 6) return `${s.slice(0, 2)}***`;
+  return `${s.slice(0, 4)}***${s.slice(-4)}`;
+}
+
+function readApiApps() {
+  try {
+    const row = db.db.prepare('SELECT value FROM app_meta WHERE key = ?').get(API_APPS_KEY);
+    const list = row ? JSON.parse(row.value || '[]') : [];
+    return Array.isArray(list) ? list : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeApiApps(list) {
+  db.db.prepare('INSERT OR REPLACE INTO app_meta (key, value) VALUES (?, ?)').run(API_APPS_KEY, JSON.stringify(list));
+  dbSnapshot.requestSnapshot();
+}
+
+function publicApiApp(app) {
+  return {
+    id: app.id,
+    label: app.label,
+    api_id: app.api_id,
+    api_hash_masked: maskSecret(app.api_hash),
+    created_at: app.created_at || null,
+  };
+}
+
+function listApiApps() {
+  return readApiApps().map(publicApiApp);
+}
+
+function createApiApp(body = {}) {
+  const label = String(body.label || '').trim().slice(0, 80);
+  const apiId = Number(body.api_id || body.apiId || 0);
+  const apiHash = String(body.api_hash || body.apiHash || '').trim();
+  if (!apiId || !apiHash) {
+    const err = new Error('API ID aur API Hash dono zaroori hain.');
+    err.status = 400;
+    throw err;
+  }
+  const apps = readApiApps();
+  const exists = apps.find((a) => {
+    if (Number(a.api_id) !== apiId) return false;
+    const stored = String(a.api_hash || '');
+    const plain = stored.startsWith('v1:') ? (() => { try { return decrypt(stored); } catch { return stored; } })() : stored;
+    return plain === apiHash;
+  });
+  if (exists) {
+    if (label && !exists.label) { exists.label = label; writeApiApps(apps); }
+    return publicApiApp(exists);
+  }
+  const app = {
+    id: `app_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`,
+    label: label || `App ${apiId}`,
+    api_id: apiId,
+    api_hash: encrypt(apiHash),
+    created_at: nowSec(),
+  };
+  apps.push(app);
+  writeApiApps(apps);
+  return publicApiApp(app);
+}
+
+function deleteApiApp(id) {
+  const key = String(id || '').trim();
+  const apps = readApiApps();
+  const next = apps.filter((a) => a.id !== key);
+  if (next.length === apps.length) return false;
+  writeApiApps(next);
+  return true;
+}
+
+function resolveStoredApiApp(appId) {
+  const key = String(appId || '').trim();
+  if (!key) return null;
+  const app = readApiApps().find((a) => a.id === key);
+  if (!app) return null;
+  const apiHash = String(app.api_hash || '').startsWith('v1:') ? decrypt(app.api_hash) : String(app.api_hash || '');
+  return { apiId: Number(app.api_id), apiHash, appId: app.id, label: app.label || '' };
+}
 
 // Telegram rate-limits OTP requests per phone number (PHONE_PASSWORD_FLOOD).
 // Guard repeated Send OTP / Resend clicks so the cooldown does not keep growing.
@@ -155,6 +242,13 @@ function listTgConnections() {
 function accountStatus(row, includeQr = true) {
   const s = getSessionState(row.id);
   const sessionSaved = hasSession(row.id);
+  const appId = (row.extra && row.extra.api_app_id) || null;
+  const apiId = (row.extra && row.extra.api_id) || null;
+  let apiLabel = (row.extra && row.extra.api_app_label) || null;
+  if (appId && !apiLabel) {
+    const found = readApiApps().find((a) => a.id === appId);
+    if (found) apiLabel = found.label;
+  }
   return {
     id: row.id,
     name: row.name,
@@ -170,6 +264,9 @@ function accountStatus(row, includeQr = true) {
     needs_qr: s?.phase === 'qr_waiting',
     needs_password: s?.phase === 'password_needed',
     login_method: s?.qrMode ? 'qr' : (s?.pending ? 'otp' : null),
+    api_app_id: appId,
+    api_app_label: apiLabel,
+    api_id: apiId,
     qr_data_url: includeQr && s?.phase === 'qr_waiting' ? (s.qr?.dataUrl || null) : null,
     qr_expires_at: s?.phase === 'qr_waiting' ? (s.qr?.expiresAt || null) : null,
   };
@@ -186,14 +283,42 @@ function getStatus(id) {
 }
 
 function resolveApiCreds(body = {}) {
-  const apiId = Number(body.api_id || body.apiId || config.telegramApiId || 0);
-  const apiHash = String(body.api_hash || body.apiHash || config.telegramApiHash || '').trim();
+  const requestedAppId = String(body.api_app_id || body.apiAppId || body.app_id || '').trim();
+  if (requestedAppId) {
+    const selected = resolveStoredApiApp(requestedAppId);
+    if (!selected || !selected.apiId || !selected.apiHash) {
+      const err = new Error('Selected Telegram API app nahi mila. Pehle API app add karein ya sahi app select karein.');
+      err.status = 400;
+      throw err;
+    }
+    return { apiId: selected.apiId, apiHash: selected.apiHash, appId: selected.appId, appLabel: selected.label };
+  }
+
+  const rawId = body.api_id ?? body.apiId ?? '';
+  const rawHash = body.api_hash ?? body.apiHash ?? '';
+  const hasRaw = String(rawId).trim() !== '' || String(rawHash).trim() !== '';
+  const apiId = Number(rawId || config.telegramApiId || 0);
+  const apiHash = String(rawHash || config.telegramApiHash || '').trim();
   if (!apiId || !apiHash) {
-    const err = new Error('Telegram API ID aur API Hash chahiye (my.telegram.org → API Development Tools). Form me API ID/Hash dal dein, ya server environment me TELEGRAM_API_ID / TELEGRAM_API_HASH set karein (Render Dashboard → Environment).');
+    const err = new Error('Telegram API ID aur API Hash chahiye (my.telegram.org → API Development Tools). Saved app select karein ya form me API ID/Hash dal dein, ya server environment me TELEGRAM_API_ID / TELEGRAM_API_HASH set karein.');
     err.status = 400;
     throw err;
   }
-  return { apiId, apiHash };
+
+  // When the user typed raw credentials, save/reuse them as a selectable app so
+  // next time they don't need to paste the hash again.
+  let appId = '';
+  let appLabel = '';
+  if (hasRaw) {
+    const saved = createApiApp({
+      label: String(body.api_app_label || body.apiAppLabel || '').trim(),
+      api_id: apiId,
+      api_hash: apiHash,
+    });
+    appId = saved.id;
+    appLabel = saved.label;
+  }
+  return { apiId, apiHash, appId, appLabel };
 }
 
 function makeClient(apiId, apiHash, sessionStr = '') {
@@ -314,26 +439,39 @@ async function connectClient(connectionId, client, row) {
   return accountStatus({ ...row, extra, account_id: s.me.id || row.account_id });
 }
 
-function ensureConnectionRow({ id, name, phone } = {}) {
+function ensureConnectionRow({ id, name, phone, apiId, apiAppId, apiAppLabel } = {}) {
   if (id) {
     const row = db.db.prepare('SELECT * FROM connections WHERE id = ? AND channel = ?').get(Number(id), CHANNEL);
     if (!row) { const err = new Error('Telegram account not found'); err.status = 404; throw err; }
     row.extra = safeJson(row.extra);
-    if (phone) { row.extra.phone = phone; db.updateConnection(row.id, { extra: row.extra }); }
-    if (name && String(name).trim()) db.updateConnection(row.id, { name: String(name).trim() });
-    return db.db.prepare('SELECT * FROM connections WHERE id = ?').get(row.id) ? { ...row, ...db.db.prepare('SELECT * FROM connections WHERE id = ?').get(row.id), extra: safeJson(db.db.prepare('SELECT * FROM connections WHERE id = ?').get(row.id).extra) } : row;
+    let changed = false;
+    if (phone) { row.extra.phone = phone; changed = true; }
+    if (apiId) { row.extra.api_id = Number(apiId); changed = true; }
+    if (apiAppId) { row.extra.api_app_id = String(apiAppId); changed = true; }
+    if (apiAppLabel) { row.extra.api_app_label = String(apiAppLabel); changed = true; }
+    const patch = {};
+    if (changed) patch.extra = row.extra;
+    if (name && String(name).trim()) patch.name = String(name).trim();
+    if (Object.keys(patch).length) db.updateConnection(row.id, patch);
+    const fresh = db.db.prepare('SELECT * FROM connections WHERE id = ?').get(row.id);
+    return fresh ? { ...fresh, extra: safeJson(fresh.extra) } : row;
   }
   const cleanName = String(name || '').trim() || `Telegram ${Date.now().toString(36)}`;
-  const created = db.createConnection({ channel: CHANNEL, name: cleanName, apiHost: 'telegram_user', extra: phone ? { phone } : {}, enabled: true });
-  return { ...created, extra: phone ? { phone } : {} };
+  const extra = {};
+  if (phone) extra.phone = phone;
+  if (apiId) extra.api_id = Number(apiId);
+  if (apiAppId) extra.api_app_id = String(apiAppId);
+  if (apiAppLabel) extra.api_app_label = String(apiAppLabel);
+  const created = db.createConnection({ channel: CHANNEL, name: cleanName, apiHost: 'telegram_user', extra, enabled: true });
+  return { ...created, extra };
 }
 
 async function startLogin(body = {}) {
-  const { apiId, apiHash } = resolveApiCreds(body);
+  const { apiId, apiHash, appId, appLabel } = resolveApiCreds(body);
   const phone = String(body.phone || '').trim();
   if (!phone) { const err = new Error('Phone number zaroori hai (international format, e.g. +923001234567)'); err.status = 400; throw err; }
   checkOtpCooldown(phone);
-  const row = ensureConnectionRow({ id: body.id || body.connection_id, name: body.name, phone });
+  const row = ensureConnectionRow({ id: body.id || body.connection_id, name: body.name, phone, apiId, apiAppId: appId, apiAppLabel: appLabel });
   const cid = row.id;
   const s = getSessionState(cid);
   clearQrState(s);
@@ -357,12 +495,16 @@ async function startLogin(body = {}) {
   }
   markOtpRequest(phone, false);
   s.client = client;
-  s.pending = { phoneCodeHash: result.phoneCodeHash, phone, apiId, apiHash, isCodeViaApp: !!result.isCodeViaApp };
+  s.pending = { phoneCodeHash: result.phoneCodeHash, phone, apiId, apiHash, apiAppId: appId || null, isCodeViaApp: !!result.isCodeViaApp };
   writeAuth(cid, 'pending', s.pending);
   s.phase = 'code_sent';
   s.last_error = null;
-  const extra = safeJson(row.extra); extra.phone = phone; extra.api_id = apiId;
-  writeAuth(cid,'config',{apiId, apiHash});
+  const extra = safeJson(row.extra);
+  extra.phone = phone;
+  extra.api_id = apiId;
+  if (appId) extra.api_app_id = appId;
+  if (appLabel) extra.api_app_label = appLabel;
+  writeAuth(cid, 'config', { apiId, apiHash, appId: appId || null, label: appLabel || '' });
   db.updateConnection(cid, { extra, name: row.name });
   emit(s);
   return { ok: true, id: cid, phase: s.phase, phone, message: 'OTP code Telegram par bhej diya gaya hai. Code enter karein.' };
@@ -372,8 +514,8 @@ async function startLogin(body = {}) {
 // The QR encodes `tg://login?token=...`; scanning it in the Telegram app
 // authorizes this MTProto client with no phone number or OTP needed.
 async function startQrLogin(body = {}) {
-  const { apiId, apiHash } = resolveApiCreds(body);
-  const row = ensureConnectionRow({ id: body.id || body.connection_id, name: body.name });
+  const { apiId, apiHash, appId, appLabel } = resolveApiCreds(body);
+  const row = ensureConnectionRow({ id: body.id || body.connection_id, name: body.name, apiId, apiAppId: appId, apiAppLabel: appLabel });
   const cid = row.id;
   const s = getSessionState(cid);
   clearQrState(s);
@@ -387,7 +529,9 @@ async function startQrLogin(body = {}) {
 
   const extra = safeJson(row.extra);
   extra.api_id = apiId;
-  writeAuth(cid, 'config', { apiId, apiHash });
+  if (appId) extra.api_app_id = appId;
+  if (appLabel) extra.api_app_label = appLabel;
+  writeAuth(cid, 'config', { apiId, apiHash, appId: appId || null, label: appLabel || '' });
   db.updateConnection(cid, { extra, name: row.name });
 
   const client = makeClient(apiId, apiHash, '');
@@ -582,10 +726,11 @@ async function connectSaved(id) {
   row.extra = safeJson(row.extra);
   const saved = readAuth(cid, 'session');
   if (!saved?.session) { const err = new Error('Is account ka session nahi mila. Dobara login karein.'); err.status = 400; throw err; }
-  const savedCfg = readAuth(cid,'config') || {};
-  const apiId = Number(row.extra.api_id || savedCfg.apiId || config.telegramApiId || 0);
-  const apiHash = String(row.extra.api_hash || savedCfg.apiHash || config.telegramApiHash || '');
-  if (!apiId || !apiHash) { const err = new Error('API ID/Hash missing. .env me TELEGRAM_API_ID/HASH set karein.'); err.status = 400; throw err; }
+  const savedCfg = readAuth(cid, 'config') || {};
+  const selectedApp = row.extra.api_app_id ? resolveStoredApiApp(row.extra.api_app_id) : null;
+  const apiId = Number(selectedApp?.apiId || row.extra.api_id || savedCfg.apiId || config.telegramApiId || 0);
+  const apiHash = String(selectedApp?.apiHash || row.extra.api_hash || savedCfg.apiHash || config.telegramApiHash || '');
+  if (!apiId || !apiHash) { const err = new Error('API ID/Hash missing. Is account ke liye API app select karein ya env API credentials set karein.'); err.status = 400; throw err; }
   const s = getSessionState(cid);
   if (s.client) { try { await safeDisconnect(s.client); } catch {} }
   const client = makeClient(apiId, apiHash, saved.session);
@@ -670,4 +815,4 @@ function getClient(id) {
   return s && s.phase === 'open' && s.client ? s.client : null;
 }
 
-module.exports = { CHANNEL, listAccounts, getStatus, startLogin, startQrLogin, cancelQrLogin, resendCode, confirmCode, confirmPassword, connectSaved, logout, removeAccount, autoStart, sendText, createAccount, getClient };
+module.exports = { CHANNEL, listAccounts, getStatus, listApiApps, createApiApp, deleteApiApp, startLogin, startQrLogin, cancelQrLogin, resendCode, confirmCode, confirmPassword, connectSaved, logout, removeAccount, autoStart, sendText, createAccount, getClient };

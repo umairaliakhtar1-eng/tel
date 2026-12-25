@@ -124,6 +124,9 @@ export const api = {
   waQrResume: (id) => request(`/wa-qr/bulk/${id}/resume`, { method: 'POST' }),
 
   tgUserConfig: () => request('/telegram-user/config'),
+  tgUserApiApps: () => request('/telegram-user/api-apps'),
+  tgUserCreateApiApp: (payload) => request('/telegram-user/api-apps', { method: 'POST', body: payload }),
+  tgUserDeleteApiApp: (id) => request(`/telegram-user/api-apps/${id}`, { method: 'DELETE' }),
   tgUserAccounts: () => request('/telegram-user/accounts'),
   tgUserImportAccounts: (payload) => request('/telegram-user/import-accounts', { method: 'POST', body: payload }),
   tgUserCreate: (name) => request('/telegram-user/accounts', { method: 'POST', body: { name } }),
