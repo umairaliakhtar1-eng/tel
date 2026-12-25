@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { api, downloadTgBulkCsv, uploadFile } from '../api';
+import { useAuth } from '../context/AuthContext.jsx';
 
 const STATUS_META = {
   sent: 'bg-emerald-100 text-emerald-700',
@@ -121,6 +122,8 @@ function StatusPill({ status }) {
 }
 
 export default function TgBulk() {
+  const { user } = useAuth();
+  const isOwner = user?.role === 'owner';
   const [data, setData] = useState(null);
   const [selectedIds, setSelectedIds] = useState([]);
   const [numbers, setNumbers] = useState('');
@@ -139,6 +142,10 @@ export default function TgBulk() {
   const [campaignName, setCampaignName] = useState('');
   const [editingCampaignId, setEditingCampaignId] = useState(null);
   const [campaignBusy, setCampaignBusy] = useState(false);
+  const [showLimits, setShowLimits] = useState(false);
+  const [limitDraft, setLimitDraft] = useState(null);
+  const [limitsBusy, setLimitsBusy] = useState(false);
+  const [resetBusyId, setResetBusyId] = useState(null);
 
   const fileInputRef = useRef(null);
   const mediaInputRef = useRef(null);
@@ -169,6 +176,63 @@ export default function TgBulk() {
     const t = setInterval(refresh, 4000);
     return () => clearInterval(t);
   }, [refresh]);
+
+  function openLimits() {
+    const L = data?.limits || {};
+    setLimitDraft({
+      min_delay_ms: Math.round((L.min_delay_ms || 1000) / 1000),
+      default_delay_ms: Math.round((L.default_delay_ms || 15000) / 1000),
+      hourly_cap: L.hourly_cap || 30,
+      daily_cap: L.daily_cap || 150,
+      error_cooldown_minutes: L.error_cooldown_minutes || 20,
+      peer_flood_max_cooldown_minutes: L.peer_flood_max_cooldown_minutes || 360,
+      break_every: L.break_every || 25,
+      break_ms: Math.round((L.break_ms || 120000) / 60000),
+    });
+    setShowLimits(true);
+  }
+
+  async function saveLimits(e) {
+    e.preventDefault();
+    if (!limitDraft) return;
+    setLimitsBusy(true);
+    setErr('');
+    try {
+      await api.tgBulkSetLimits({
+        min_delay_ms: Number(limitDraft.min_delay_ms) * 1000,
+        default_delay_ms: Number(limitDraft.default_delay_ms) * 1000,
+        hourly_cap: Number(limitDraft.hourly_cap),
+        daily_cap: Number(limitDraft.daily_cap),
+        error_cooldown_minutes: Number(limitDraft.error_cooldown_minutes),
+        peer_flood_max_cooldown_minutes: Number(limitDraft.peer_flood_max_cooldown_minutes),
+        break_every: Number(limitDraft.break_every),
+        break_ms: Number(limitDraft.break_ms) * 60000,
+      });
+      setNotice('Limits save ho gaye — ab turant apply honge.');
+      setShowLimits(false);
+      await refresh();
+    } catch (e) {
+      setErr(e.message || 'Could not save limits');
+    } finally {
+      setLimitsBusy(false);
+    }
+  }
+
+  async function resetQuota(e, acc) {
+    e.preventDefault();
+    e.stopPropagation();
+    setResetBusyId(acc.id);
+    setErr('');
+    try {
+      await api.tgBulkResetQuota(acc.id);
+      setNotice(`"${acc.name}" ka rest/cooldown clear ho gaya.`);
+      await refresh();
+    } catch (e) {
+      setErr(e.message || 'Could not reset rest');
+    } finally {
+      setResetBusyId(null);
+    }
+  }
 
   const activeStatus = job?.status;
   const jobActive = ['running', 'paused', 'cancelling'].includes(activeStatus);
@@ -211,7 +275,7 @@ export default function TgBulk() {
   const selectedConnected = accounts.filter((a) => selectedIds.includes(a.id) && a.connected);
 
   const contactCount = useMemo(() => countEntries(numbers), [numbers]);
-  const minDelay = Math.round((limits.min_delay_ms || 5000) / 1000);
+  const minDelay = Math.round((limits.min_delay_ms || 1000) / 1000);
   const maxDelay = Math.round((limits.max_delay_ms || 300000) / 1000);
   const chosenDelay = Math.max(minDelay, Math.min(maxDelay, Number(delaySeconds) || 15));
   const messageLimit = media ? limits.max_caption_chars || 1024 : limits.max_message_chars || 4096;
@@ -221,8 +285,10 @@ export default function TgBulk() {
   const effectiveRecipients = perAccCap > 0 && selectedConnected.length
     ? Math.min(contactCount, perAccCap * selectedConnected.length)
     : contactCount;
-  const etaSeconds = effectiveRecipients * chosenDelay
-    + Math.floor(Math.max(0, effectiveRecipients - 1) / (limits.break_every || 25)) * Math.round((limits.break_ms || 120000) / 1000);
+  const waves = Math.ceil(effectiveRecipients / Math.max(1, selectedConnected.length));
+  const etaSeconds = waves * chosenDelay
+    + Math.floor(Math.max(0, waves - 1) * Math.max(1, selectedConnected.length) / (limits.break_every || 25))
+      * Math.round((limits.break_ms || 120000) / 1000);
   const eta = etaSeconds >= 60 ? `≈ ${Math.round(etaSeconds / 60)} min` : `≈ ${etaSeconds}s`;
 
   const activeDisplays = job || data?.active_job || null;
@@ -482,13 +548,78 @@ export default function TgBulk() {
               {selectedConnected.length ? ` · ${selectedConnected.length} selected` : ''}
             </p>
           </div>
-          <Link
-            to="/channels"
-            className="rounded-lg border border-brand bg-white px-3 py-1.5 text-xs font-semibold text-brand hover:bg-brand-soft"
-          >
-            + Personal account add karein
-          </Link>
+          <div className="flex flex-wrap items-center gap-2">
+            {isOwner ? (
+              <button
+                type="button"
+                onClick={showLimits ? () => setShowLimits(false) : openLimits}
+                className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                {showLimits ? 'Close limits' : 'Edit limits / rest'}
+              </button>
+            ) : null}
+            <Link
+              to="/channels"
+              className="rounded-lg border border-brand bg-white px-3 py-1.5 text-xs font-semibold text-brand hover:bg-brand-soft"
+            >
+              + Personal account add karein
+            </Link>
+          </div>
         </div>
+
+        {isOwner && showLimits && limitDraft ? (
+          <form onSubmit={saveLimits} className="rounded-xl border border-brand/30 bg-white p-4 shadow-sm">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-bold text-slate-800">Limits & Telegram rest (live editable)</h2>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  Changes turant save ho jate hain (redeploy ki zaroorat nahi). Telegram PEER_FLOOD par bhi rest lagta hai —
+                  kisi account ka rest jaldi hatane ke liye us card par <b>Reset rest</b> dabayein.
+                </p>
+              </div>
+            </div>
+            <div className="mt-3 grid gap-3 sm:grid-cols-4">
+              {[
+                ['min_delay_ms', 'Min delay (sec)', 1, 300],
+                ['default_delay_ms', 'Default delay (sec)', 1, 300],
+                ['hourly_cap', 'Per-account hourly cap', 1, 100000],
+                ['daily_cap', 'Per-account daily cap', 1, 1000000],
+                ['error_cooldown_minutes', 'Throttle rest base (min)', 1, 1440],
+                ['peer_flood_max_cooldown_minutes', 'PEER_FLOOD max rest (min)', 1, 1440],
+                ['break_every', 'Break after N msgs', 1, 100000],
+                ['break_ms', 'Break length (min)', 0, 600],
+              ].map(([key, label, min, max]) => (
+                <label key={key} className="text-xs font-semibold text-slate-600">
+                  {label}
+                  <input
+                    type="number"
+                    min={min}
+                    max={max}
+                    value={limitDraft[key]}
+                    onChange={(e) => setLimitDraft((prev) => ({ ...prev, [key]: e.target.value }))}
+                    className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm font-normal"
+                  />
+                </label>
+              ))}
+            </div>
+            <div className="mt-3 flex items-center gap-3">
+              <button
+                type="submit"
+                disabled={limitsBusy}
+                className="rounded-lg bg-gradient-to-br from-brand to-lemon px-4 py-2 text-xs font-semibold text-white disabled:opacity-50"
+              >
+                {limitsBusy ? 'Saving...' : 'Save limits'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowLimits(false)}
+                className="text-xs font-semibold text-slate-500 hover:underline"
+              >
+                Cancel
+              </button>
+            </div>
+          </form>
+        ) : null}
 
         {!accounts.length ? (
           <div className="rounded-xl border border-amber-200 bg-amber-50 p-5 text-sm text-amber-800">
@@ -558,6 +689,16 @@ export default function TgBulk() {
                           Aaj {q.day_used}/{q.day_limit} · Ghanta {q.hour_used}/{q.hour_limit} · Total {q.total_sent}
                           {q.cooldown_left > 0 ? ` · ${Math.ceil(q.cooldown_left / 60)} min rest` : ''}
                         </p>
+                      ) : null}
+                      {isOwner && q && (q.cooldown_left > 0 || blocked) ? (
+                        <button
+                          type="button"
+                          disabled={resetBusyId === acc.id}
+                          onClick={(e) => resetQuota(e, acc)}
+                          className="mt-1 rounded border border-red-200 bg-red-50 px-2 py-0.5 text-[10px] font-semibold text-red-700 hover:bg-red-100 disabled:opacity-50"
+                        >
+                          {resetBusyId === acc.id ? 'Resetting...' : 'Reset rest'}
+                        </button>
                       ) : null}
                     </div>
                   </label>

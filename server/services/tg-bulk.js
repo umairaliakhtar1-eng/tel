@@ -42,7 +42,10 @@ const MAX_MESSAGE_CHARS = 4096;
 const MAX_CAPTION_CHARS = 1024;
 const ALLOWED_MEDIA_TYPES = ['image', 'video', 'audio', 'document'];
 
-const LIMITS = {
+// Limits can be edited live by the owner (persisted in app_meta), so tuning
+// caps/rest does not require a Render redeploy or losing in-flight jobs.
+const LIMITS_META_KEY = 'tg_bulk_runtime_limits';
+const BASE_LIMITS = {
   max_contacts: MAX_CONTACTS,
   min_delay_ms: MIN_DELAY_MS,
   max_delay_ms: MAX_DELAY_MS,
@@ -51,10 +54,78 @@ const LIMITS = {
   daily_cap: DAILY_CAP,
   break_every: BREAK_EVERY,
   break_ms: BREAK_MS,
+  error_cooldown_minutes: Math.round(ERROR_COOLDOWN_MS / 60000),
   peer_flood_max_cooldown_minutes: Math.round(PEER_FLOOD_MAX_COOLDOWN_SEC / 60),
-  max_message_chars: MAX_MESSAGE_CHARS,
-  max_caption_chars: MAX_CAPTION_CHARS,
 };
+const LIMIT_BOUNDS = {
+  min_delay_ms: [1000, 300000],
+  max_delay_ms: [1000, 600000],
+  default_delay_ms: [1000, 300000],
+  hourly_cap: [1, 100000],
+  daily_cap: [1, 1000000],
+  break_every: [1, 100000],
+  break_ms: [0, 600000],
+  error_cooldown_minutes: [1, 1440],
+  peer_flood_max_cooldown_minutes: [1, 1440],
+};
+
+function getLimitOverrides() {
+  try {
+    const row = db.db.prepare('SELECT value FROM app_meta WHERE key = ?').get(LIMITS_META_KEY);
+    return row ? JSON.parse(row.value || '{}') : {};
+  } catch { return {}; }
+}
+
+function getLimits() {
+  const overrides = getLimitOverrides();
+  const out = { ...BASE_LIMITS };
+  for (const [key, [min, max]] of Object.entries(LIMIT_BOUNDS)) {
+    const raw = Number(overrides[key]);
+    if (Number.isFinite(raw)) out[key] = Math.max(min, Math.min(max, Math.round(raw)));
+  }
+  if (out.max_delay_ms < out.min_delay_ms) out.max_delay_ms = out.min_delay_ms;
+  if (out.default_delay_ms < out.min_delay_ms) out.default_delay_ms = out.min_delay_ms;
+  if (out.default_delay_ms > out.max_delay_ms) out.default_delay_ms = out.max_delay_ms;
+  return { ...out, max_message_chars: MAX_MESSAGE_CHARS, max_caption_chars: MAX_CAPTION_CHARS };
+}
+
+function setLimits(patch = {}) {
+  const overrides = getLimitOverrides();
+  let changed = 0;
+  for (const key of Object.keys(LIMIT_BOUNDS)) {
+    if (patch[key] === undefined || patch[key] === '') continue;
+    const raw = Number(patch[key]);
+    if (!Number.isFinite(raw)) {
+      const err = new Error(`Invalid value for ${key}`);
+      err.status = 400; throw err;
+    }
+    overrides[key] = raw;
+    changed += 1;
+  }
+  if (!changed) {
+    const err = new Error('Koi limit value dalein.');
+    err.status = 400; throw err;
+  }
+  db.db.prepare('INSERT OR REPLACE INTO app_meta (key, value) VALUES (?, ?)')
+    .run(LIMITS_META_KEY, JSON.stringify(overrides));
+  dbSnapshot.requestSnapshot();
+  emit({ limits_updated: true });
+  return getLimits();
+}
+
+function resetAccountQuota(connectionId) {
+  const cid = Number(connectionId);
+  if (!db.db.prepare('SELECT 1 FROM connections WHERE id = ?').get(cid)) return null;
+  const now = nowSec();
+  getCounters(cid);
+  db.db.prepare(`UPDATE tg_user_send_counters
+    SET cooldown_until = 0, hour_start = ?, hour_count = 0, day_start = ?, day_count = 0, updated_at = ?
+    WHERE connection_id = ?`).run(hourBoundary(now), dayBoundary(now), now, cid);
+  floodStrikes.delete(cid);
+  dbSnapshot.requestSnapshot();
+  emit({ quota_reset_account: cid });
+  return getQuota(cid);
+}
 
 function nowSec() { return Math.floor(Date.now() / 1000); }
 
@@ -128,11 +199,12 @@ function setCooldown(connectionId, untilSec) {
 
 function getQuota(connectionId) {
   const c = getCounters(connectionId);
+  const L = getLimits();
   return {
     hour_used: c.hour_count,
-    hour_limit: HOURLY_CAP,
+    hour_limit: L.hourly_cap,
     day_used: c.day_count,
-    day_limit: DAILY_CAP,
+    day_limit: L.daily_cap,
     total_sent: c.total_sent,
     cooldown_until: c.cooldown_until,
     cooldown_left: Math.max(0, c.cooldown_until - nowSec()),
@@ -404,13 +476,16 @@ function handleSendError(job, item, name, err) {
     item.status = 'pending';
     item.error = `${message} — baad me retry`;
     persistResult(job, item);
+    const L = getLimits();
     let cooldownSec;
     if (peerFlood && wait === 0) {
       const strike = (floodStrikes.get(item.connection_id) || 0) + 1;
       floodStrikes.set(item.connection_id, strike);
-      cooldownSec = Math.min(PEER_FLOOD_MAX_COOLDOWN_SEC, (ERROR_COOLDOWN_MS / 1000) * Math.min(8, 2 ** (strike - 1)));
+      cooldownSec = Math.min(L.peer_flood_max_cooldown_minutes * 60, L.error_cooldown_minutes * 60 * Math.min(8, 2 ** (strike - 1)));
     } else {
-      cooldownSec = wait > 0 ? Math.min(wait + 30, 3600) : ERROR_COOLDOWN_MS / 1000;
+      cooldownSec = wait > 0
+        ? Math.min(wait + 30, L.peer_flood_max_cooldown_minutes * 60)
+        : L.error_cooldown_minutes * 60;
     }
     const until = nowSec() + cooldownSec;
     setCooldown(item.connection_id, until);
@@ -647,16 +722,17 @@ async function startBulk({
     const err = new Error('Kam se kam ek number dalein ya CSV/TXT file import karein.');
     err.status = 400; throw err;
   }
-  if (raws.length > MAX_CONTACTS) {
-    const err = new Error(`Ek send me max ${MAX_CONTACTS} numbers ho sakte hain.`);
+  const L = getLimits();
+  if (raws.length > L.max_contacts) {
+    const err = new Error(`Ek send me max ${L.max_contacts} numbers ho sakte hain.`);
     err.status = 400; throw err;
   }
 
   const delayMs = Math.min(
-    MAX_DELAY_MS,
-    Math.max(MIN_DELAY_MS, Math.round((Number(delaySeconds) || DEFAULT_DELAY_MS / 1000) * 1000))
+    L.max_delay_ms,
+    Math.max(L.min_delay_ms, Math.round((Number(delaySeconds) || L.default_delay_ms / 1000) * 1000))
   );
-  const perAccountCap = Math.max(0, Math.min(MAX_CONTACTS, Math.round(Number(limitPerAccount) || 0)));
+  const perAccountCap = Math.max(0, Math.min(L.max_contacts, Math.round(Number(limitPerAccount) || 0)));
   const cc = String(defaultCountryCode || '').replace(/\D/g, '').slice(0, 4);
 
   const seen = new Set();
@@ -793,7 +869,7 @@ function getStatus({ agentId = null, isOwner = true } = {}) {
     active_job: active ? summarizeJob(active) : null,
     jobs: listJobs(10),
     campaigns: listCampaigns(),
-    limits: LIMITS,
+    limits: getLimits(),
     // Owner is unlimited; admins see their remaining message credits.
     credits: isOwner ? null : db.getAdminCredits(agentId),
   };
@@ -992,13 +1068,14 @@ function saveCampaign(body = {}, createdBy = null) {
   const messageText = body.message_text !== undefined ? String(body.message_text) : (existing?.message_text || '');
   const mediaUrl = body.media_url !== undefined ? (String(body.media_url || '').trim() || null) : (existing?.media_url || null);
   const mediaType = body.media_type !== undefined ? (String(body.media_type || '').trim() || null) : (existing?.media_type || null);
+  const L = getLimits();
   const delaySec = body.delay_seconds !== undefined
     ? Number(body.delay_seconds)
-    : (existing ? existing.delay_ms / 1000 : DEFAULT_DELAY_MS / 1000);
-  const delayMs = Math.min(MAX_DELAY_MS, Math.max(MIN_DELAY_MS,
-    Math.round((delaySec || DEFAULT_DELAY_MS / 1000) * 1000)));
+    : (existing ? existing.delay_ms / 1000 : L.default_delay_ms / 1000);
+  const delayMs = Math.min(L.max_delay_ms, Math.max(L.min_delay_ms,
+    Math.round((delaySec || L.default_delay_ms / 1000) * 1000)));
   const limitPerAccount = body.limit_per_account !== undefined
-    ? Math.max(0, Math.min(MAX_CONTACTS, Math.round(Number(body.limit_per_account) || 0)))
+    ? Math.max(0, Math.min(L.max_contacts, Math.round(Number(body.limit_per_account) || 0)))
     : (existing?.limit_per_account || 0);
   const cc = body.default_country_code !== undefined
     ? String(body.default_country_code).replace(/\D/g, '').slice(0, 4)
@@ -1134,7 +1211,10 @@ function cancelQueue() {
 }
 
 module.exports = {
-  LIMITS,
+  LIMITS: BASE_LIMITS,
+  getLimits,
+  setLimits,
+  resetAccountQuota,
   restoreOnStartup,
   getStatus,
   startBulk,

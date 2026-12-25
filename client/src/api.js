@@ -138,6 +138,8 @@ export const api = {
   tgUserDelete: (id) => request(`/telegram-user/accounts/${id}`, { method: 'DELETE' }),
 
   tgBulkStatus: () => request('/tg-bulk/status'),
+  tgBulkSetLimits: (payload) => request('/tg-bulk/limits', { method: 'PATCH', body: payload }),
+  tgBulkResetQuota: (id) => request(`/tg-bulk/accounts/${id}/reset-quota`, { method: 'POST' }),
   tgBulkStart: (payload) => request('/tg-bulk/start', { method: 'POST', body: payload }),
   tgBulkJobs: () => request('/tg-bulk/jobs'),
   tgBulkJob: (id) => request(`/tg-bulk/jobs/${id}`),

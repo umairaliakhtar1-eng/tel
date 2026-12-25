@@ -941,6 +941,29 @@ router.get('/tg-bulk/status', requireAuth, requireAdmin, (req, res) => {
   res.json(statusForAgent(req));
 });
 
+// Live-editable sending quotas / cooldowns (owner only) and per-account rest reset.
+router.get('/tg-bulk/limits', requireAuth, requireAdmin, (_req, res) => {
+  res.json({ limits: tgBulk.getLimits() });
+});
+
+router.patch('/tg-bulk/limits', requireAuth, requireOwner, (req, res) => {
+  try {
+    res.json({ ok: true, limits: tgBulk.setLimits(req.body || {}) });
+  } catch (e) {
+    res.status(e.status || 400).json({ error: e.message || 'Could not update limits' });
+  }
+});
+
+router.post('/tg-bulk/accounts/:id/reset-quota', requireAuth, requireOwner, (req, res) => {
+  try {
+    const quota = tgBulk.resetAccountQuota(req.params.id);
+    if (!quota) return res.status(404).json({ error: 'Account not found' });
+    res.json({ ok: true, quota });
+  } catch (e) {
+    res.status(e.status || 400).json({ error: e.message || 'Could not reset quota' });
+  }
+});
+
 // Multiple campaign setups + sequential safe queue
 router.get('/tg-bulk/campaigns', requireAuth, requireAdmin, (_req, res) => {
   res.json({ campaigns: tgBulk.listCampaigns() });
