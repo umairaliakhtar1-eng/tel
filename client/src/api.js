@@ -137,6 +137,7 @@ export const api = {
   tgUserConfirmCode: (payload) => request('/telegram-user/confirm-code', { method: 'POST', body: payload }),
   tgUserConfirmPassword: (payload) => request('/telegram-user/confirm-password', { method: 'POST', body: payload }),
   tgUserConnect: (id) => request(`/telegram-user/accounts/${id}/connect`, { method: 'POST' }),
+  tgUserSetApiApp: (id, api_app_id) => request(`/telegram-user/accounts/${id}/api-app`, { method: 'POST', body: { api_app_id } }),
   tgUserLogout: (id) => request(`/telegram-user/accounts/${id}/logout`, { method: 'POST' }),
   tgUserDelete: (id) => request(`/telegram-user/accounts/${id}`, { method: 'DELETE' }),
 

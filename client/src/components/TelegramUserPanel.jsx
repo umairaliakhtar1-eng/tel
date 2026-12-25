@@ -34,6 +34,11 @@ export default function TelegramUserPanel() {
       const r = await api.tgUserAccounts();
       const list = r.accounts || [];
       setAccounts(list);
+      if (Array.isArray(r.apps)) {
+        setApiApps(r.apps);
+        setSelectedAppId((prev) => prev || r.apps[0]?.id || '');
+      }
+      if (typeof r.env_api_configured === 'boolean') setEnvApiConfigured(r.env_api_configured);
       // If a login is already waiting for QR/OTP/2FA on the server (e.g. after a
       // refresh or server restart), resume that flow instead of starting a new one.
       const isPending = (a) => a.needs_qr || a.needs_code || a.needs_password;
@@ -605,6 +610,33 @@ export default function TelegramUserPanel() {
                   {a.me?.username ? ` · @${a.me.username}` : ''}
                   {(a.api_app_label || a.api_id) ? ` · API: ${a.api_app_label || `ID ${a.api_id}`}${a.api_id ? ` (${a.api_id})` : ''}` : ''}
                   {a.last_error ? ` · Error: ${a.last_error}` : ''}
+                </div>
+                <div className="mt-2 flex flex-wrap items-center gap-2">
+                  <select
+                    className="rounded border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-700"
+                    value={a.api_app_id || ''}
+                    disabled={busy}
+                    onChange={async (e) => {
+                      const apiAppId = e.target.value;
+                      setBusy(true);
+                      setMsg(null);
+                      try {
+                        await api.tgUserSetApiApp(a.id, apiAppId);
+                        setMsg({ ok: true, text: `API app updated for ${a.name}. Ab Connect dabayein.` });
+                        await load();
+                      } catch (err) {
+                        setMsg({ ok: false, text: err.message });
+                      } finally {
+                        setBusy(false);
+                      }
+                    }}
+                  >
+                    <option value="">{envApiConfigured ? 'Env default API' : 'Select API app...'}</option>
+                    {apiApps.map((app) => (
+                      <option key={app.id} value={app.id}>{app.label} — {app.api_id}</option>
+                    ))}
+                  </select>
+                  <span className="text-[11px] text-slate-400">Is number/account ki API app</span>
                 </div>
                 {a.needs_password && <AccountTwoFa account={a} onDone={load} />}
               </div>

@@ -840,7 +840,7 @@ router.delete('/telegram-user/api-apps/:id', requireAuth, requireAdmin, (req, re
 });
 
 router.get('/telegram-user/accounts', requireAuth, requireAdmin, (_req, res) => {
-  res.json({ accounts: tgUser.listAccounts(true) });
+  res.json({ accounts: tgUser.listAccounts(true), apps: tgUser.listApiApps(), env_api_configured: !!(config.telegramApiId && config.telegramApiHash) });
 });
 
 // Restore inbox accounts lost on a deploy: either merge a JSON export from a
@@ -928,6 +928,15 @@ router.post('/telegram-user/accounts/:id/connect', requireAuth, requireAdmin, as
     res.json({ ok: true, account });
   } catch (e) {
     res.status(e.status || 500).json({ error: e.message || 'Connect failed' });
+  }
+});
+
+router.post('/telegram-user/accounts/:id/api-app', requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const account = await tgUser.setAccountApiApp(req.params.id, (req.body || {}).api_app_id);
+    res.json({ ok: true, account });
+  } catch (e) {
+    res.status(e.status || 400).json({ error: e.message || 'Could not set API app' });
   }
 });
 

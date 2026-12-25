@@ -759,6 +759,63 @@ async function logout(id) {
   return { ok: true };
 }
 
+async function setAccountApiApp(id, apiAppId) {
+  const cid = Number(id);
+  const row = db.db.prepare('SELECT * FROM connections WHERE id = ? AND channel = ?').get(cid, CHANNEL);
+  if (!row) { const err = new Error('Telegram account not found'); err.status = 404; throw err; }
+  const extra = safeJson(row.extra);
+  const key = String(apiAppId || '').trim();
+  let apiId = 0;
+  let apiHash = '';
+  let appId = '';
+  let appLabel = '';
+
+  if (key) {
+    const selected = resolveStoredApiApp(key);
+    if (!selected) { const err = new Error('Selected Telegram API app nahi mila.'); err.status = 400; throw err; }
+    apiId = selected.apiId;
+    apiHash = selected.apiHash;
+    appId = selected.appId;
+    appLabel = selected.label || '';
+  } else {
+    apiId = Number(config.telegramApiId || 0);
+    apiHash = String(config.telegramApiHash || '').trim();
+    if (!apiId || !apiHash) {
+      const err = new Error('Koi API app select karein (env default configured nahi hai).');
+      err.status = 400; throw err;
+    }
+  }
+
+  extra.api_id = apiId;
+  if (appId) {
+    extra.api_app_id = appId;
+    extra.api_app_label = appLabel;
+  } else {
+    delete extra.api_app_id;
+    delete extra.api_app_label;
+  }
+  db.updateConnection(cid, { extra });
+  writeAuth(cid, 'config', { apiId, apiHash, appId: appId || null, label: appLabel || '' });
+
+  const s = getSessionState(cid);
+  if (s) {
+    clearQrState(s);
+    if (s.client) { try { await safeDisconnect(s.client); } catch {} }
+    s.client = null;
+    s.pending = null;
+    s.qrMode = false;
+    s.phase = 'disconnected';
+    s.me = null;
+    s.last_error = 'API app change ho gayi. Connect dabayein (agar session is app se compatible na ho to dobara login karna hoga).';
+    emit(s);
+  } else {
+    broadcastAccounts();
+  }
+
+  const fresh = db.db.prepare('SELECT * FROM connections WHERE id = ?').get(cid);
+  return accountStatus(fresh ? { ...fresh, extra: safeJson(fresh.extra) } : { ...row, extra }, true);
+}
+
 async function removeAccount(id) {
   const cid = Number(id);
   const row = db.db.prepare('SELECT id FROM connections WHERE id = ? AND channel = ?').get(cid, CHANNEL);
@@ -815,4 +872,4 @@ function getClient(id) {
   return s && s.phase === 'open' && s.client ? s.client : null;
 }
 
-module.exports = { CHANNEL, listAccounts, getStatus, listApiApps, createApiApp, deleteApiApp, startLogin, startQrLogin, cancelQrLogin, resendCode, confirmCode, confirmPassword, connectSaved, logout, removeAccount, autoStart, sendText, createAccount, getClient };
+module.exports = { CHANNEL, listAccounts, getStatus, listApiApps, createApiApp, deleteApiApp, startLogin, startQrLogin, cancelQrLogin, resendCode, confirmCode, confirmPassword, connectSaved, logout, removeAccount, autoStart, sendText, createAccount, getClient, setAccountApiApp };
