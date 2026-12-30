@@ -41,7 +41,6 @@ function formatTime(ts) {
 export default function TgValidator() {
   const [statusData, setStatusData] = useState(null);
   const [selectedIds, setSelectedIds] = useState([]);
-  const [selectedInit, setSelectedInit] = useState(false);
   const [input, setInput] = useState('');
   const [countryCode, setCountryCode] = useState('92');
   const [delayMs, setDelayMs] = useState('800');
@@ -52,30 +51,87 @@ export default function TgValidator() {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
   const [notice, setNotice] = useState('');
+  const [activity, setActivity] = useState('');
   const fileRef = useRef(null);
+  const jobIdRef = useRef(null);
+  const selectedInitRef = useRef(false);
+
+  useEffect(() => { jobIdRef.current = jobId; }, [jobId]);
+
+  const applyStatus = useCallback((data) => {
+    if (!data) return;
+    setStatusData(data);
+    if (!selectedInitRef.current) {
+      selectedInitRef.current = true;
+      setSelectedIds((data.accounts || []).filter((a) => a.connected).map((a) => a.id));
+    }
+  }, []);
 
   const refreshStatus = useCallback(async () => {
     try {
       const data = await api.tgValidatorStatus();
-      setStatusData(data);
-      if (!selectedInit) {
-        setSelectedInit(true);
-        setSelectedIds((data.accounts || []).filter((a) => a.connected).map((a) => a.id));
-      }
-      if (data.active_job && !jobId) setJobId(data.active_job.id);
+      applyStatus(data);
+      if (data.active_job && !jobIdRef.current) setJobId(data.active_job.id);
       setErr('');
     } catch (e) {
       setErr(e.message || 'Could not load Telegram validator status');
     }
-  }, [jobId, selectedInit]);
+  }, [applyStatus]);
 
   useEffect(() => {
     refreshStatus();
-    const t = setInterval(refreshStatus, 4000);
+    const t = setInterval(refreshStatus, 5000);
     return () => clearInterval(t);
   }, [refreshStatus]);
 
-  // Follow the selected job live while it is running.
+  // Live log over the shared SSE stream: every checked number / activity event
+  // is pushed by the server as soon as it happens (no waiting for polling).
+  useEffect(() => {
+    const source = new EventSource('/api/stream');
+    source.addEventListener('tg-validator', (event) => {
+      let payload;
+      try { payload = JSON.parse(event.data); } catch { return; }
+      if (payload.status) {
+        applyStatus(payload.status);
+        if (payload.status.active_job && !jobIdRef.current) setJobId(payload.status.active_job.id);
+      }
+      if (payload.activity) setActivity(payload.activity);
+
+      const current = jobIdRef.current;
+      if (!current || payload.job_id !== current) return;
+
+      if (payload.result) {
+        setJob((prev) => {
+          if (!prev || prev.id !== current) return prev;
+          if ((prev.results || []).some((r) => r.seq === payload.result.seq)) return prev;
+          return { ...prev, results: [...(prev.results || []), payload.result] };
+        });
+      }
+      const active = payload.status?.active_job;
+      if (active && active.id === current) {
+        setJob((prev) => (prev && prev.id === current ? {
+          ...prev,
+          status: active.status,
+          total: active.total,
+          valid: active.valid,
+          invalid: active.invalid,
+          error: active.error,
+          pending: active.pending,
+          finished_at: active.finished_at,
+          last_error: active.last_error,
+        } : prev));
+      }
+      if (payload.done) {
+        api.tgValidatorJob(current).then(({ job: fresh }) => {
+          if (jobIdRef.current === current) { setJob(fresh); setActivity(''); }
+        }).catch(() => {});
+        refreshStatus();
+      }
+    });
+    return () => source.close();
+  }, [applyStatus, refreshStatus]);
+
+  // Polling fallback in case SSE reconnects or an event is missed.
   useEffect(() => {
     if (!jobId) return undefined;
     let alive = true;
@@ -85,8 +141,8 @@ export default function TgValidator() {
         const { job: next } = await api.tgValidatorJob(jobId);
         if (!alive) return;
         setJob(next);
-        if (next.status === 'running') timer = setTimeout(tick, 1500);
-        else refreshStatus();
+        if (next.status === 'running') timer = setTimeout(tick, 3000);
+        else { setActivity(''); refreshStatus(); }
       } catch (e) {
         if (!alive) return;
         if (e.status === 404) {
@@ -94,7 +150,7 @@ export default function TgValidator() {
           setJobId(null);
           return;
         }
-        timer = setTimeout(tick, 3000);
+        timer = setTimeout(tick, 4000);
       }
     }
     tick();
@@ -151,6 +207,7 @@ export default function TgValidator() {
       setJob(res.job);
       setJobId(res.job.id);
       setFilter('all');
+      setActivity('Validation start ho gayi — pehla check chal raha hai…');
       setNotice('Validation start ho gaya — sab connected accounts se data check ho raha hai.');
       refreshStatus();
     } catch (e2) {
@@ -168,6 +225,19 @@ export default function TgValidator() {
       refreshStatus();
     } catch (e2) {
       setErr(e2.message || 'Could not cancel');
+    }
+  }
+
+  async function resume(id) {
+    setErr('');
+    try {
+      const res = await api.tgValidatorResume(id);
+      setJob(res.job);
+      setJobId(res.job.id);
+      setNotice('Validation dobara start ho gayi — sirf error / pending entries check hongi.');
+      refreshStatus();
+    } catch (e2) {
+      setErr(e2.message || 'Could not resume validation');
     }
   }
 
@@ -333,6 +403,10 @@ export default function TgValidator() {
                   <button type="button" onClick={cancel} className="rounded-lg border border-red-200 bg-red-50 px-3 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-100">
                     Cancel
                   </button>
+                ) : job.error + job.pending > 0 ? (
+                  <button type="button" onClick={() => resume(job.id)} className="rounded-lg border border-brand bg-brand-soft px-3 py-1.5 text-xs font-semibold text-brand hover:opacity-90">
+                    Resume errors
+                  </button>
                 ) : null}
                 <button type="button" onClick={() => downloadCsv(job.id)} className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50">
                   Download CSV
@@ -362,6 +436,14 @@ export default function TgValidator() {
                 <div className="h-full rounded-full bg-gradient-to-r from-brand to-lemon transition-all" style={{ width: `${progress}%` }} />
               </div>
               <p className="mt-1 text-[11px] text-slate-400">{progress}% complete · accounts: {(job.account_names || []).join(', ') || '—'}</p>
+              {isLive ? (
+                <p className="mt-1 flex items-center gap-1.5 text-[11px] font-medium text-brand">
+                  <span className="inline-block h-2 w-2 animate-pulse rounded-full bg-brand" />
+                  {activity || 'Live log on — har check ka result foran table me aa jayega…'}
+                </p>
+              ) : job.last_error ? (
+                <p className="mt-1 text-[11px] font-medium text-red-600">{job.last_error}</p>
+              ) : null}
             </div>
 
             <div className="mt-4 flex flex-wrap items-center gap-2">

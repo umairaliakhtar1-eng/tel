@@ -1155,6 +1155,16 @@ router.post('/tg-validator/jobs/:id/cancel', requireAuth, requireAdmin, (req, re
   res.json({ job });
 });
 
+router.post('/tg-validator/jobs/:id/resume', requireAuth, requireAdmin, (req, res) => {
+  try {
+    const job = tgValidator.resumeJob(req.params.id);
+    if (!job) return res.status(404).json({ error: 'Validation job not found' });
+    res.json({ job });
+  } catch (e) {
+    res.status(e.status || 400).json({ error: e.message || 'Could not resume validation' });
+  }
+});
+
 router.delete('/tg-validator/jobs/:id', requireAuth, requireAdmin, (req, res) => {
   try {
     const ok = tgValidator.deleteJob(req.params.id);

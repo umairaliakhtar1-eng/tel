@@ -164,6 +164,7 @@ export const api = {
   tgValidatorStart: (payload) => request('/tg-validator/start', { method: 'POST', body: payload }),
   tgValidatorJob: (id) => request(`/tg-validator/jobs/${id}`),
   tgValidatorCancel: (id) => request(`/tg-validator/jobs/${id}/cancel`, { method: 'POST' }),
+  tgValidatorResume: (id) => request(`/tg-validator/jobs/${id}/resume`, { method: 'POST' }),
   tgValidatorDeleteJob: (id) => request(`/tg-validator/jobs/${id}`, { method: 'DELETE' }),
   conversation: (id) => request(`/conversations/${id}`),
   reply: (id, payload) => request(`/conversations/${id}/reply`, { method: 'POST', body: payload }),

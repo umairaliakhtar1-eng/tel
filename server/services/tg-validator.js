@@ -20,12 +20,8 @@ const MAX_ITEMS = 500;
 const MIN_DELAY_MS = 200;
 const MAX_DELAY_MS = 30000;
 const DEFAULT_DELAY_MS = 800;
-const ACCOUNT_COOLDOWN_MS = 60 * 1000;
-
-function envInt(name, fallback) {
-  const value = Number(process.env[name]);
-  return Number.isFinite(value) && value > 0 ? Math.round(value) : fallback;
-}
+const LOOKUP_TIMEOUT_MS = 12000;
+const ENTRY_TIMEOUT_MS = 45000;
 
 function nowSec() { return Math.floor(Date.now() / 1000); }
 
@@ -38,6 +34,27 @@ function sleep(ms) {
 
 function emit(event = {}) {
   try { broadcast('tg-validator', { ...event, status: getStatus() }); } catch {}
+}
+
+async function withTimeout(promise, ms, label) {
+  let timer;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timeout`)), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function safeJsonArray(value) {
+  try {
+    const parsed = JSON.parse(value || '[]');
+    return Array.isArray(parsed) ? parsed : [];
+  } catch { return []; }
 }
 
 // ------------------------------------------------------------ input parsing
@@ -291,7 +308,69 @@ function activeConnections(accountIds) {
     .filter(Boolean);
 }
 
+function invalidResult(entry, msg) {
+  return {
+    input: entry.input,
+    number: entry.kind === 'phone' ? entry.number : '',
+    username: entry.kind === 'username' ? `@${entry.username}` : '',
+    name: entry.name || '',
+    status: 'invalid',
+    error: msg || 'Invalid input',
+    last_seen: '',
+    last_seen_type: 'invalid',
+  };
+}
+
+// Try every connected account (rotating the start so load is shared), with a
+// hard per-account timeout so one stuck session cannot freeze the whole job.
+async function lookupEntry(connections, entry, job) {
+  const start = (job._cursor = ((job._cursor || 0) + 1) % connections.length);
+  const order = [...connections.slice(start), ...connections.slice(0, start)];
+  const deadline = Date.now() + ENTRY_TIMEOUT_MS;
+  let lastErr = '';
+
+  for (let round = 0; round < 2; round += 1) {
+    if (Date.now() >= deadline) break;
+    if (round > 0) {
+      const cooled = order.map((a) => accountCooldown.get(a.id) || 0).filter((t) => t > Date.now());
+      const waitMs = cooled.length === order.length
+        ? Math.min(30000, Math.max(500, Math.min(...cooled) - Date.now() + 200))
+        : Math.min(3000, Math.max(500, job.delay_ms));
+      if (Date.now() + waitMs >= deadline) break;
+      await sleep(waitMs);
+    }
+    for (const account of order) {
+      if (Date.now() >= deadline) break;
+      if (job.cancel_requested || activeJobs.get(job.id)?.cancel_requested) return null;
+      if ((accountCooldown.get(account.id) || 0) > Date.now()) continue;
+      emit({ job_id: job.id, activity: `Checking ${entry.input} via ${account.name}…` });
+      try {
+        const { user, bio } = await withTimeout(
+          resolveWithAccount(account.client, entry),
+          Math.min(LOOKUP_TIMEOUT_MS, Math.max(1000, deadline - Date.now())),
+          'Telegram lookup'
+        );
+        return { result: resultFromUser(entry, user, bio, account), lastErr: '' };
+      } catch (e) {
+        const msg = String(e?.message || e || 'Lookup failed');
+        lastErr = msg;
+        if (e?.notRegistered || NOT_REGISTERED_RE.test(msg)) {
+          // Authoritative Telegram answer: number not registered / username not found.
+          return { result: invalidResult(entry, msg), lastErr: msg };
+        }
+        if (FLOOD_RE.test(msg)) {
+          const waitSec = Math.max(30, floodWaitSeconds(e) || 60);
+          accountCooldown.set(account.id, Date.now() + waitSec * 1000);
+          emit({ job_id: job.id, activity: `${account.name}: flood wait ${waitSec}s — agle account par try…` });
+        }
+      }
+    }
+  }
+  return { result: null, lastErr };
+}
+
 async function runJob(job, items) {
+  console.log(`[tg-validator] job ${job.id} start: ${items.length} entries, ${(job.account_names || []).length} accounts`);
   const connections = activeConnections(job.account_ids);
   if (!connections.length) {
     job.status = 'error';
@@ -302,117 +381,38 @@ async function runJob(job, items) {
     return;
   }
 
-  let cursor = 0;
   for (let i = 0; i < items.length; i += 1) {
     if (job.cancel_requested || activeJobs.get(job.id)?.cancel_requested) {
       job.status = 'cancelled';
       break;
     }
     const entry = items[i];
-    let result = null;
-    let lastErr = entry.error || '';
-
+    let result;
     if (entry.kind === 'invalid') {
-      result = {
-        input: entry.input, status: 'invalid', error: entry.error || 'Invalid input',
-        last_seen: '', last_seen_type: 'invalid',
-      };
+      result = invalidResult(entry, entry.error);
     } else {
-      // Rotate starting account so work is spread over every logged-in account.
-      const start = cursor++ % connections.length;
-      const order = [...connections.slice(start), ...connections.slice(0, start)];
-      for (const account of order) {
-        if (job.cancel_requested || activeJobs.get(job.id)?.cancel_requested) break;
-        const coolUntil = accountCooldown.get(account.id) || 0;
-        if (coolUntil > Date.now()) continue;
-        try {
-          const { user, bio } = await resolveWithAccount(account.client, entry);
-          result = resultFromUser(entry, user, bio, account);
-          break;
-        } catch (e) {
-          const msg = String(e?.message || e || 'Lookup failed');
-          const err = new Error(msg);
-          err.notRegistered = !!e?.notRegistered || NOT_REGISTERED_RE.test(msg);
-          err.flood = FLOOD_RE.test(msg);
-          lastErr = msg;
-          if (err.notRegistered) {
-            // Authoritative Telegram answer: not registered / username not found.
-            result = {
-              input: entry.input,
-              number: entry.kind === 'phone' ? entry.number : '',
-              username: entry.kind === 'username' ? `@${entry.username}` : '',
-              name: entry.name || '',
-              status: 'invalid',
-              error: msg,
-              last_seen: '',
-              last_seen_type: 'invalid',
-            };
-            break;
-          }
-          if (err.flood) {
-            const waitSec = Math.max(30, floodWaitSeconds(e) || 60);
-            accountCooldown.set(account.id, Date.now() + waitSec * 1000);
-          }
-        }
-      }
-      if (!result) {
-        // Every account was on cooldown (or all failed transiently): wait until
-        // the earliest cooldown clears (capped) instead of failing the whole list.
-        const cooled = order.map((a) => accountCooldown.get(a.id) || 0).filter((t) => t > Date.now());
-        const waitMs = cooled.length === order.length
-          ? Math.min(30000, Math.max(500, Math.min(...cooled) - Date.now() + 200))
-          : Math.min(3000, Math.max(500, job.delay_ms));
-        await sleep(waitMs);
-        for (const account of order) {
-          if (job.cancel_requested || activeJobs.get(job.id)?.cancel_requested) break;
-          if ((accountCooldown.get(account.id) || 0) > Date.now()) continue;
-          try {
-            const { user, bio } = await resolveWithAccount(account.client, entry);
-            result = resultFromUser(entry, user, bio, account);
-            break;
-          } catch (e) {
-            const msg = String(e?.message || e || 'Lookup failed');
-            lastErr = msg;
-            if (NOT_REGISTERED_RE.test(msg) || e?.notRegistered) {
-              result = {
-                input: entry.input,
-                number: entry.kind === 'phone' ? entry.number : '',
-                username: entry.kind === 'username' ? `@${entry.username}` : '',
-                name: entry.name || '',
-                status: 'invalid',
-                error: msg,
-                last_seen: '',
-                last_seen_type: 'invalid',
-              };
-              break;
-            }
-            if (FLOOD_RE.test(msg)) {
-              accountCooldown.set(account.id, Date.now() + Math.max(30, floodWaitSeconds(e) || 60) * 1000);
-            }
-          }
-        }
-      }
-      if (!result) {
-        result = {
-          input: entry.input,
-          number: entry.kind === 'phone' ? entry.number : '',
-          username: entry.kind === 'username' ? `@${entry.username}` : '',
-          name: entry.name || '',
-          status: 'error',
-          error: lastErr || 'Sare accounts busy ya rate-limited hain',
-          last_seen: '',
-          last_seen_type: 'error',
-        };
-      }
+      const outcome = await lookupEntry(connections, entry, job);
+      if (!outcome) { job.status = 'cancelled'; break; }
+      result = outcome.result || {
+        input: entry.input,
+        number: entry.kind === 'phone' ? entry.number : '',
+        username: entry.kind === 'username' ? `@${entry.username}` : '',
+        name: entry.name || '',
+        status: 'error',
+        error: outcome.lastErr || 'Sare accounts busy ya rate-limited hain',
+        last_seen: '',
+        last_seen_type: 'error',
+      };
     }
 
     job.pending = Math.max(0, job.pending - 1);
     if (result.status === 'valid') job.valid += 1;
     else if (result.status === 'invalid') job.invalid += 1;
     else job.error += 1;
-    insertResult(job, i + 1, result);
+    insertResult(job, (job.seq_offset || 0) + i + 1, result);
     persistStats(job);
     emit({ job_id: job.id, result });
+    console.log(`[tg-validator] ${job.id} ${result.status}: ${result.input} -> ${result.name || result.error || ''}`);
 
     if (job.delay_ms > 0 && i < items.length - 1) await sleep(job.delay_ms);
   }
@@ -480,16 +480,29 @@ function startValidation(body = {}, createdBy = null) {
     VALUES (@id, @status, @account_ids, @account_names, @delay_ms, @default_country_code, @total,
      @valid, @invalid, @error, @pending, @created_by, @created_at, @started_at)`)
     .run({
-      ...job,
+      id: job.id,
+      status: job.status,
       account_ids: JSON.stringify(job.account_ids),
       account_names: JSON.stringify(job.account_names),
+      delay_ms: job.delay_ms,
+      default_country_code: job.default_country_code,
+      total: job.total,
+      valid: job.valid,
+      invalid: job.invalid,
+      error: job.error,
+      pending: job.pending,
+      created_by: job.created_by,
+      created_at: job.created_at,
+      started_at: job.started_at,
     });
   dbSnapshot.requestSnapshot();
 
   const state = { cancel_requested: false };
   activeJobs.set(id, state);
+  console.log(`[tg-validator] started ${id} (${items.length} entries, accounts: ${job.account_names.join(', ')})`);
   setImmediate(() => {
     runJob(job, items).catch((e) => {
+      console.warn(`[tg-validator] job ${id} fatal:`, e.message);
       job.status = 'error';
       job.last_error = String(e?.message || e);
       job.finished_at = nowSec();
@@ -499,6 +512,58 @@ function startValidation(body = {}, createdBy = null) {
     });
   });
   return jobFromRow(db.db.prepare('SELECT * FROM tg_validator_jobs WHERE id = ?').get(id), true);
+}
+
+// Re-run only error/pending entries of an existing job (e.g. after a flood or
+// server restart stopped it midway). Valid/invalid results are kept as-is.
+function resumeJob(id) {
+  const key = String(id);
+  const row = db.db.prepare('SELECT * FROM tg_validator_jobs WHERE id = ?').get(key);
+  if (!row) return null;
+  if (activeJobs.has(key) || row.status === 'running') return getJob(key);
+
+  const all = db.db.prepare('SELECT * FROM tg_validator_results WHERE job_id = ? ORDER BY seq').all(key);
+  const redoRows = all.filter((r) => r.status === 'error' || r.status === 'pending');
+  if (!redoRows.length) return getJob(key);
+  const entries = redoRows.map((r) => parseInput(r.input, row.default_country_code)[0]).filter(Boolean);
+  if (!entries.length) return getJob(key);
+
+  db.db.prepare("DELETE FROM tg_validator_results WHERE job_id = ? AND status IN ('error', 'pending')").run(key);
+  const kept = all.filter((r) => r.status === 'valid' || r.status === 'invalid');
+  const job = {
+    id: key,
+    status: 'running',
+    account_ids: safeJsonArray(row.account_ids),
+    account_names: safeJsonArray(row.account_names),
+    delay_ms: row.delay_ms,
+    default_country_code: row.default_country_code || '',
+    total: kept.length + entries.length,
+    valid: kept.filter((r) => r.status === 'valid').length,
+    invalid: kept.filter((r) => r.status === 'invalid').length,
+    error: 0,
+    pending: entries.length,
+    last_error: null,
+    created_by: row.created_by,
+    created_at: row.created_at,
+    started_at: nowSec(),
+    finished_at: null,
+    seq_offset: all.reduce((max, r) => Math.max(max, Number(r.seq) || 0), 0),
+  };
+  persistStats(job);
+  activeJobs.set(key, { cancel_requested: false });
+  console.log(`[tg-validator] resume ${key} (${entries.length} entries)`);
+  setImmediate(() => {
+    runJob(job, entries).catch((e) => {
+      console.warn(`[tg-validator] resume ${key} fatal:`, e.message);
+      job.status = 'error';
+      job.last_error = String(e?.message || e);
+      job.finished_at = nowSec();
+      persistStats(job);
+      activeJobs.delete(key);
+      emit({ job_id: key, done: true });
+    });
+  });
+  return getJob(key);
 }
 
 function cancelJob(id) {
@@ -530,6 +595,7 @@ module.exports = {
   MAX_ITEMS,
   parseInput,
   startValidation,
+  resumeJob,
   getJob,
   listJobs,
   getStatus,
