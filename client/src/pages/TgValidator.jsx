@@ -352,7 +352,7 @@ export default function TgValidator() {
             className="mt-2 w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-xs leading-6 text-slate-800 outline-none focus:border-brand"
           />
           <p className="mt-1 text-[11px] text-slate-400">
-            Max 500 entries · duplicate automatically remove hote hain · agar local number (0300...) ho to default country code use hoga.
+            Max 10,000 entries · duplicate automatically remove hote hain · agar local number (0300...) ho to default country code use hoga.
           </p>
 
           <div className="mt-3 flex flex-wrap items-end gap-3">

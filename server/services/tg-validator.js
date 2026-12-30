@@ -16,7 +16,7 @@ const tgUser = require('./telegram-user');
 const { rawNumberList, normalizeNumber, splitNameAndNumber } = require('./wa-qr');
 const { getPeer, floodWaitSeconds } = require('./tg-bulk');
 
-const MAX_ITEMS = 500;
+const MAX_ITEMS = 10000;
 const MIN_DELAY_MS = 200;
 const MAX_DELAY_MS = 30000;
 const DEFAULT_DELAY_MS = 800;
