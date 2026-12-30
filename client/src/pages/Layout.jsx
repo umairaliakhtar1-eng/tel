@@ -146,6 +146,9 @@ export default function Layout() {
                     <MenuLink to="/tg-bulk" onPick={() => setMenuOpen(false)}>
                       TG Bulk Sending
                     </MenuLink>
+                    <MenuLink to="/tg-validator" onPick={() => setMenuOpen(false)}>
+                      TG Validator
+                    </MenuLink>
                     {user.role === 'owner' ? (
                       <>
                         <MenuLink to="/reports" onPick={() => setMenuOpen(false)}>

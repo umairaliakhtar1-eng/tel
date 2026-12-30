@@ -232,6 +232,13 @@ async function main() {
   } catch (e) {
     console.warn('[tg-bulk] restore skipped:', e.message);
   }
+
+  // Cancel in-flight validator jobs left over from a previous process.
+  try {
+    require('./services/tg-validator').restoreOnStartup();
+  } catch (e) {
+    console.warn('[tg-validator] restore skipped:', e.message);
+  }
 }
 
 main().catch((e) => {

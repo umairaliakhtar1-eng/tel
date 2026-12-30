@@ -198,6 +198,51 @@ CREATE TABLE IF NOT EXISTS tg_user_bulk_campaigns (
 );
 CREATE INDEX IF NOT EXISTS idx_tg_bulk_campaigns_queue ON tg_user_bulk_campaigns(status, queue_order, created_at);
 
+-- Telegram validator: checks phone numbers / @usernames against all connected
+-- personal Telegram accounts and stores name, username and last seen status.
+CREATE TABLE IF NOT EXISTS tg_validator_jobs (
+  id TEXT PRIMARY KEY,
+  status TEXT NOT NULL DEFAULT 'running',
+  account_ids TEXT NOT NULL DEFAULT '[]',
+  account_names TEXT NOT NULL DEFAULT '[]',
+  delay_ms INTEGER NOT NULL DEFAULT 800,
+  default_country_code TEXT NOT NULL DEFAULT '',
+  total INTEGER NOT NULL DEFAULT 0,
+  valid INTEGER NOT NULL DEFAULT 0,
+  invalid INTEGER NOT NULL DEFAULT 0,
+  error INTEGER NOT NULL DEFAULT 0,
+  pending INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  created_by INTEGER,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  started_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  finished_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_tg_validator_jobs_created ON tg_validator_jobs(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS tg_validator_results (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  job_id TEXT NOT NULL REFERENCES tg_validator_jobs(id) ON DELETE CASCADE,
+  seq INTEGER NOT NULL,
+  input TEXT NOT NULL DEFAULT '',
+  number TEXT NOT NULL DEFAULT '',
+  username TEXT NOT NULL DEFAULT '',
+  name TEXT NOT NULL DEFAULT '',
+  bio TEXT NOT NULL DEFAULT '',
+  telegram_user_id TEXT,
+  last_seen TEXT NOT NULL DEFAULT '',
+  last_seen_type TEXT NOT NULL DEFAULT '',
+  last_seen_at INTEGER,
+  is_bot INTEGER NOT NULL DEFAULT 0,
+  connection_id INTEGER,
+  connection_name TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending',
+  error TEXT,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  checked_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_tg_validator_results_job ON tg_validator_results(job_id, seq);
+
 -- Admin message credits used for Telegram bulk sending. Owner is unlimited
 -- (no row needed). Every add/deduct is recorded in the ledger for auditing.
 CREATE TABLE IF NOT EXISTS admin_credits (

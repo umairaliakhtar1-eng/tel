@@ -159,6 +159,12 @@ export const api = {
   tgBulkDequeueCampaign: (id) => request(`/tg-bulk/campaigns/${id}/dequeue`, { method: 'POST' }),
   tgBulkCancelQueue: () => request('/tg-bulk/queue/cancel', { method: 'POST' }),
   tgBulkDeleteCampaign: (id) => request(`/tg-bulk/campaigns/${id}`, { method: 'DELETE' }),
+
+  tgValidatorStatus: () => request('/tg-validator/status'),
+  tgValidatorStart: (payload) => request('/tg-validator/start', { method: 'POST', body: payload }),
+  tgValidatorJob: (id) => request(`/tg-validator/jobs/${id}`),
+  tgValidatorCancel: (id) => request(`/tg-validator/jobs/${id}/cancel`, { method: 'POST' }),
+  tgValidatorDeleteJob: (id) => request(`/tg-validator/jobs/${id}`, { method: 'DELETE' }),
   conversation: (id) => request(`/conversations/${id}`),
   reply: (id, payload) => request(`/conversations/${id}/reply`, { method: 'POST', body: payload }),
   editMessage: (id, messageId, body) =>

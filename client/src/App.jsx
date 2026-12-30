@@ -8,6 +8,7 @@ import MyChats from './pages/MyChats.jsx';
 import Agents from './pages/Agents.jsx';
 import Channels from './pages/Channels.jsx';
 import TgBulk from './pages/TgBulk.jsx';
+import TgValidator from './pages/TgValidator.jsx';
 import KnowledgeBase from './pages/KnowledgeBase.jsx';
 import Reports from './pages/Reports.jsx';
 
@@ -52,6 +53,7 @@ export default function App() {
         <Route path="/agents" element={<StaffOnly><Agents /></StaffOnly>} />
         <Route path="/channels" element={<StaffOnly><Channels /></StaffOnly>} />
         <Route path="/tg-bulk" element={<StaffOnly><TgBulk /></StaffOnly>} />
+        <Route path="/tg-validator" element={<StaffOnly><TgValidator /></StaffOnly>} />
         <Route path="/reports" element={<OwnerOnly><Reports /></OwnerOnly>} />
 
         <Route path="/knowledge-base" element={<OwnerOnly><KnowledgeBase /></OwnerOnly>} />

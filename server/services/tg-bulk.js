@@ -1226,6 +1226,8 @@ module.exports = {
   deleteJob,
   csvForJob,
   getQuota,
+  getPeer,
+  floodWaitSeconds,
   listCampaigns,
   getCampaign,
   saveCampaign,

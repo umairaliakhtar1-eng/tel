@@ -12,6 +12,7 @@ const { syncConnection } = require('./services/sync');
 const waQr = require('./services/wa-qr');
 const tgUser = require('./services/telegram-user');
 const tgBulk = require('./services/tg-bulk');
+const tgValidator = require('./services/tg-validator');
 const webhooklog = require('./services/webhooklog');
 const dbSnapshot = require('./services/db-snapshot');
 const tgImport = require('./services/telegram-import');
@@ -1112,6 +1113,55 @@ router.delete('/tg-bulk/jobs/:id', requireAuth, requireAdmin, (req, res) => {
     res.json({ ok: true });
   } catch (e) {
     res.status(e.status || 400).json({ error: e.message || 'Could not delete log' });
+  }
+});
+
+// ----------------------------------------------------- Telegram validator
+router.get('/tg-validator/status', requireAuth, requireAdmin, (_req, res) => {
+  res.json(tgValidator.getStatus());
+});
+
+router.post('/tg-validator/start', requireAuth, requireAdmin, (req, res) => {
+  try {
+    const body = req.body || {};
+    const job = tgValidator.startValidation(body, req.agent.id);
+    res.status(202).json({ job });
+  } catch (e) {
+    res.status(e.status || 400).json({ error: e.message || 'Could not start validation' });
+  }
+});
+
+router.get('/tg-validator/jobs', requireAuth, requireAdmin, (_req, res) => {
+  res.json({ jobs: tgValidator.listJobs() });
+});
+
+router.get('/tg-validator/jobs/:id', requireAuth, requireAdmin, (req, res) => {
+  const job = tgValidator.getJob(req.params.id);
+  if (!job) return res.status(404).json({ error: 'Validation job not found' });
+  res.json({ job });
+});
+
+router.get('/tg-validator/jobs/:id/csv', requireAuth, requireAdmin, (req, res) => {
+  const csv = tgValidator.csvForJob(req.params.id);
+  if (!csv) return res.status(404).json({ error: 'Validation job not found' });
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="tg-validator-${req.params.id}.csv"`);
+  res.send(csv);
+});
+
+router.post('/tg-validator/jobs/:id/cancel', requireAuth, requireAdmin, (req, res) => {
+  const job = tgValidator.cancelJob(req.params.id);
+  if (!job) return res.status(404).json({ error: 'Validation job not found' });
+  res.json({ job });
+});
+
+router.delete('/tg-validator/jobs/:id', requireAuth, requireAdmin, (req, res) => {
+  try {
+    const ok = tgValidator.deleteJob(req.params.id);
+    if (!ok) return res.status(404).json({ error: 'Validation job not found' });
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(e.status || 400).json({ error: e.message || 'Could not delete validation job' });
   }
 });
 
