@@ -14,6 +14,7 @@ const ALLOWED_MIME_TYPES = [
   'image/bmp',
   'image/svg+xml',
   'application/pdf',
+  'application/octet-stream',
   'text/plain',
   'video/mp4',
   'video/webm',

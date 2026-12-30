@@ -7,7 +7,7 @@ const db = require('../db');
 const dbSnapshot = require('./db-snapshot');
 const { encrypt, decrypt } = require('./crypto');
 const { broadcast } = require('../realtime');
-const { saveUpload } = require('./uploads');
+const { saveUpload, isAllowedMime } = require('./uploads');
 
 const CHANNEL = 'telegram_user';
 const API_APPS_KEY = 'telegram_api_apps';
@@ -367,6 +367,108 @@ async function resolveSender(client, msg) {
 
 function textFromMessage(msg) { return String((msg && (msg.message || msg.text)) || '').trim(); }
 
+// GramJS exposes media directly on the message object (unlike the Bot API's
+// file_id). Derive a filename/mime so we can download and store the file in
+// our own uploads (local or R2) instead of showing only a text placeholder.
+function telegramMediaInfo(msg) {
+  const id = msg.id != null ? msg.id : Date.now();
+  const docOf = (value) => (value && value.className === 'Document' ? value : null);
+  const mimeOf = (doc, fallback) => String((doc && doc.mimeType) || fallback || '').split(';')[0].trim();
+  const nameOf = (doc, fallback) => {
+    const attrs = doc && Array.isArray(doc.attributes) ? doc.attributes : [];
+    const named = attrs.find((a) => a && a.className === 'DocumentAttributeFilename');
+    return String((named && named.fileName) || fallback || '');
+  };
+
+  if (msg.photo) {
+    return { type: 'image', mediaType: 'image', mime: 'image/jpeg', fileName: `telegram-photo-${id}.jpg`, placeholder: '[Photo]' };
+  }
+  if (msg.sticker) {
+    const doc = docOf(msg.sticker);
+    return {
+      type: 'sticker',
+      mediaType: 'image',
+      mime: mimeOf(doc, 'image/webp'),
+      fileName: nameOf(doc, `telegram-sticker-${id}.webp`),
+      placeholder: '[Sticker]',
+    };
+  }
+  if (msg.gif) {
+    const doc = docOf(msg.gif);
+    return {
+      type: 'image',
+      mediaType: 'image',
+      mime: mimeOf(doc, 'image/gif'),
+      fileName: nameOf(doc, `telegram-gif-${id}.gif`),
+      placeholder: '[GIF]',
+    };
+  }
+  if (msg.video || msg.videoNote) {
+    const doc = docOf(msg.video || msg.videoNote);
+    const kind = msg.videoNote ? 'videonote' : 'video';
+    return {
+      type: 'video',
+      mediaType: 'video',
+      mime: mimeOf(doc, 'video/mp4'),
+      fileName: nameOf(doc, `telegram-${kind}-${id}.mp4`),
+      placeholder: '[Video]',
+    };
+  }
+  if (msg.voice) {
+    const doc = docOf(msg.voice);
+    return {
+      type: 'audio',
+      mediaType: 'audio',
+      mime: mimeOf(doc, 'audio/ogg'),
+      fileName: nameOf(doc, `telegram-voice-${id}.ogg`),
+      placeholder: '[Voice message]',
+    };
+  }
+  if (msg.audio) {
+    const doc = docOf(msg.audio);
+    return {
+      type: 'audio',
+      mediaType: 'audio',
+      mime: mimeOf(doc, 'audio/mpeg'),
+      fileName: nameOf(doc, `telegram-audio-${id}.mp3`),
+      placeholder: '[Audio]',
+    };
+  }
+  if (msg.document) {
+    const doc = docOf(msg.document);
+    const name = nameOf(doc, `telegram-document-${id}`);
+    const mime = mimeOf(doc, 'application/octet-stream');
+    return {
+      type: 'document',
+      mediaType: 'document',
+      mime: isAllowedMime(mime) ? mime : 'application/octet-stream',
+      fileName: name,
+      placeholder: `[Document: ${name}]`,
+    };
+  }
+  return null;
+}
+
+async function downloadIncomingMedia(msg, media) {
+  let timer;
+  try {
+    const buffer = await Promise.race([
+      msg.downloadMedia(),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('timeout')), 60000);
+      }),
+    ]);
+    if (!buffer || !buffer.length) return null;
+    const saved = await saveUpload(Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer), media.fileName, media.mime);
+    return { url: saved.url, media_type: saved.media_type || media.mediaType };
+  } catch (e) {
+    console.warn(`[telegram-user] media download fail (${media.type}): ${e.message}`);
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 async function handleIncoming(connectionId, client, event) {
   try {
     const msg = event.message;
@@ -390,13 +492,17 @@ async function handleIncoming(connectionId, client, event) {
     let type = 'text';
     let mediaType = null;
     let mediaUrl = null;
-    if (msg.media && !body) {
-      if (msg.photo) { type = 'image'; mediaType = 'image'; body = '[Photo]'; }
-      else if (msg.video || msg.videoNote) { type = 'video'; mediaType = 'video'; body = '[Video]'; }
-      else if (msg.voice) { type = 'audio'; mediaType = 'audio'; body = '[Voice message]'; }
-      else if (msg.document) { type = 'document'; mediaType = 'document'; body = '[Document]'; }
-      else { type = 'document'; body = '[Media]'; }
-    } else if (msg.media && msg.photo) { type = 'image'; mediaType = 'image'; }
+    const media = telegramMediaInfo(msg);
+    if (media) {
+      const saved = await downloadIncomingMedia(msg, media);
+      type = media.type;
+      mediaType = saved ? saved.media_type : media.mediaType;
+      mediaUrl = saved ? saved.url : null;
+      body = body || media.placeholder;
+    } else if (msg.media && !body) {
+      type = 'document';
+      body = '[Media]';
+    }
 
     db.incrementUnread(conversation.id, false);
     db.reopenIfResolved(conversation.id);

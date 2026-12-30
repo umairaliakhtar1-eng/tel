@@ -42,6 +42,19 @@ function isProfilePicUrl(url) {
   return /stp=cp0_dst-jpg/i.test(value) || /platform-lookaside\.fbsbx\.com/i.test(value) || /lookaside\.fbsbx\.com/i.test(value);
 }
 
+// Stored placeholders keep the conversation-list preview readable, but once the
+// actual media is available the bubble should show the media, not "[Photo]".
+const MEDIA_PLACEHOLDER = /^\[(Photo|Image|Video|Animation|GIF|Voice message|Audio|Sticker|Document(?:: [^\]]+)?|Media)\]$/i;
+
+function hasVisibleMedia(m) {
+  return !!m && !!m.media_url && !isProfilePicUrl(m.media_url);
+}
+
+function displayBody(m) {
+  const body = m && m.body ? String(m.body) : '';
+  return hasVisibleMedia(m) && MEDIA_PLACEHOLDER.test(body.trim()) ? '' : body;
+}
+
 function fileNameOf(url) {
   try {
     const path = String(url || '').split('?')[0].split('#')[0];
@@ -121,9 +134,11 @@ function Previews({ items, onRemove, small = false }) {
 function QuoteBar({ quote, mine = false }) {
   if (!quote) return null;
   const sender = quote.sender === 'agent' ? 'Agent' : quote.sender === 'ai' ? 'AI Assistant' : quote.sender === 'note' ? 'Note' : quote.sender === 'customer' ? 'Customer' : 'You';
-  const quoteKind = quote.media_url && !isProfilePicUrl(quote.media_url) ? String(quote.media_type || '').toLowerCase() : '';
+  const hasMedia = hasVisibleMedia(quote);
+  const quoteKind = hasMedia ? String(quote.media_type || '').toLowerCase() : '';
   const quoteIsImage = quoteKind === 'image' || quoteKind === 'sticker' || quoteKind === 'photo';
-  const label = quote.body || (quoteIsImage ? 'Photo' : quoteKind === 'video' ? 'Video' : quoteKind ? 'File' : '');
+  const quoteBody = hasMedia && MEDIA_PLACEHOLDER.test(String(quote.body || '').trim()) ? '' : quote.body;
+  const label = quoteBody || (quoteIsImage ? 'Photo' : quoteKind === 'video' ? 'Video' : quoteKind === 'audio' ? 'Audio' : quoteKind ? 'File' : '');
   return (
     <div className={`mb-1.5 flex items-start gap-2 rounded-md border-l-2 px-2 py-1 text-[11px] ${mine ? 'border-white/60 bg-white/10 text-white/90' : 'border-brand bg-slate-100 text-slate-600'}`}>
       <div className="min-w-0 flex-1">
@@ -157,6 +172,7 @@ function DeletedBody({ m }) {
 }
 
 function MessageBubble({ m, onReply, replying, onDelete, canDelete, canEdit, onEdit, showAgent, onRetry, onOpenImage, onContextMenu, isOwner }) {
+  const body = displayBody(m);
   if (m.sender === 'note') {
     return (
       <div className="flex justify-center py-1">
@@ -164,7 +180,7 @@ function MessageBubble({ m, onReply, replying, onDelete, canDelete, canEdit, onE
           <p className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-amber-700">Team note</p>
           {m.deleted_at ? <DeletedBody m={m} isOwner={isOwner} /> : <>
             <Media m={m} className="mb-1 max-h-64 max-w-full" onOpenImage={onOpenImage} />
-            {m.body ? <p id={`msg-body-${m.id}`} className="whitespace-pre-wrap break-words">{m.body}</p> : null}
+            {body ? <p id={`msg-body-${m.id}`} className="whitespace-pre-wrap break-words">{body}</p> : null}
           </>}
           <div className="mt-1 flex items-center justify-end gap-2 text-[10px] text-slate-400">
             {canDelete && !m.deleted_at && <button onClick={onDelete} title="Delete note" className="hover:text-red-500">Delete</button>}
@@ -190,7 +206,7 @@ function MessageBubble({ m, onReply, replying, onDelete, canDelete, canEdit, onE
             <QuoteBar quote={m.reply_to} mine={mine} />
             {m.deleted_at ? <DeletedBody m={m} /> : <>
               <Media m={m} className="mb-1 max-h-72 w-full max-w-sm object-contain" mine={mine} onOpenImage={onOpenImage} />
-              {m.body ? <p id={`msg-body-${m.id}`} className="whitespace-pre-wrap break-words">{m.body}</p> : null}
+              {body ? <p id={`msg-body-${m.id}`} className="whitespace-pre-wrap break-words">{body}</p> : null}
             </>}
             <div className={`mt-1 flex items-center justify-end gap-1.5 text-[10px] ${mine ? 'text-slate-500' : 'text-slate-400'}`}>
               {m.edited_at ? <span className="italic">edited</span> : null}
