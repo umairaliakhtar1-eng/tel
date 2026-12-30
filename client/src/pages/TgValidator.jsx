@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { api } from '../api';
+import { api, downloadTgValidatorCsv } from '../api';
 
 const STATUS_BADGE = {
   valid: 'bg-emerald-100 text-emerald-700',
@@ -251,8 +251,12 @@ export default function TgValidator() {
     }
   }
 
-  function downloadCsv(id) {
-    window.open(`/api/tg-validator/jobs/${id}/csv`, '_blank', 'noopener,noreferrer');
+  async function downloadCsv(id) {
+    try {
+      await downloadTgValidatorCsv(id);
+    } catch (e2) {
+      setErr(e2.message || 'CSV download nahi ho saka.');
+    }
   }
 
   const isLive = job?.status === 'running';

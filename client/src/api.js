@@ -275,6 +275,27 @@ export async function downloadTgBulkCsv(jobId) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+// Download a saved Telegram validator log as CSV (needs the auth header).
+export async function downloadTgValidatorCsv(jobId) {
+  const token = getToken();
+  const res = await fetch(`/api/tg-validator/jobs/${encodeURIComponent(jobId)}/csv`, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.error || `Export failed with ${res.status}`);
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `tg-validator-${jobId}.csv`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 // Download an authenticated FAQ export as a file (JSON or CSV).
 export async function downloadFaqExport(format = 'json') {
   const token = getToken();
