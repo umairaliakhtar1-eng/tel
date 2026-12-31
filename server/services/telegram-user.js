@@ -207,6 +207,10 @@ function getSessionState(id) {
       qrToken: null,
       qrMode: false,
       qrPassword: null,
+      connectPromise: null,
+      retryCount: 0,
+      nextRetryAt: 0,
+      authFailed: false,
     };
     sessions.set(cid, s);
   }
@@ -256,7 +260,7 @@ function accountStatus(row, includeQr = true) {
     account_id: row.account_id || null,
     phone: (row.extra && row.extra.phone) || s?.pending?.phone || null,
     phase: s?.phase || 'disconnected',
-    connected: s?.phase === 'open',
+    connected: s?.phase === 'open' && s?.client?.connected !== false,
     has_session: sessionSaved,
     me: s?.me || null,
     last_error: s?.last_error || null,
@@ -528,6 +532,10 @@ async function connectClient(connectionId, client, row) {
   const me = await client.getMe();
   s.client = client;
   s.phase = 'open';
+  s.retryCount = 0;
+  s.nextRetryAt = 0;
+  s.authFailed = false;
+  s.last_error = null;
   s.me = { id: me?.id ? String(me.id) : null, name: [me?.firstName, me?.lastName].filter(Boolean).join(' ') || me?.username || row.name, username: me?.username || null, phone: me?.phone ? `+${me.phone}` : null };
   s.last_error = null;
   const extra = safeJson(row.extra);
@@ -825,30 +833,111 @@ async function confirmPassword(body = {}) {
   }
 }
 
+// Session-level errors Telegram will never heal with a retry — these need a
+// fresh login. Everything else (network blip, timeout, temporary flood) is
+// retried automatically by the reconnect watchdog below.
+const PERMANENT_AUTH_RE = /AUTH_KEY_UNREGISTERED|SESSION_REVOKED|AUTH_KEY_INVALID|USER_DEACTIVATED|SESSION_PASSWORD_NEEDED|session nahi mila|Dobara login karein/i;
+const WATCHDOG_CHECK_MS = 15000;
+const RETRY_BASE_MS = 30000;
+const RETRY_MAX_MS = 300000;
+const MAX_PARALLEL_CONNECT = 3;
+
 async function connectSaved(id) {
   const cid = Number(id);
-  const row = db.db.prepare('SELECT * FROM connections WHERE id = ? AND channel = ?').get(cid, CHANNEL);
-  if (!row) { const err = new Error('Telegram account not found'); err.status = 404; throw err; }
-  row.extra = safeJson(row.extra);
-  const saved = readAuth(cid, 'session');
-  if (!saved?.session) { const err = new Error('Is account ka session nahi mila. Dobara login karein.'); err.status = 400; throw err; }
-  const savedCfg = readAuth(cid, 'config') || {};
-  const selectedApp = row.extra.api_app_id ? resolveStoredApiApp(row.extra.api_app_id) : null;
-  const apiId = Number(selectedApp?.apiId || row.extra.api_id || savedCfg.apiId || config.telegramApiId || 0);
-  const apiHash = String(selectedApp?.apiHash || row.extra.api_hash || savedCfg.apiHash || config.telegramApiHash || '');
-  if (!apiId || !apiHash) { const err = new Error('API ID/Hash missing. Is account ke liye API app select karein ya env API credentials set karein.'); err.status = 400; throw err; }
   const s = getSessionState(cid);
-  if (s.client) { try { await safeDisconnect(s.client); } catch {} }
-  const client = makeClient(apiId, apiHash, saved.session);
-  return await connectClient(cid, client, row);
+  if (s?.connectPromise) return s.connectPromise;
+  const run = (async () => {
+    const row = db.db.prepare('SELECT * FROM connections WHERE id = ? AND channel = ?').get(cid, CHANNEL);
+    if (!row) { const err = new Error('Telegram account not found'); err.status = 404; throw err; }
+    row.extra = safeJson(row.extra);
+    const saved = readAuth(cid, 'session');
+    if (!saved?.session) {
+      s.authFailed = true;
+      const err = new Error('Is account ka session nahi mila. Dobara login karein.');
+      err.status = 400;
+      throw err;
+    }
+    const savedCfg = readAuth(cid, 'config') || {};
+    const selectedApp = row.extra.api_app_id ? resolveStoredApiApp(row.extra.api_app_id) : null;
+    const apiId = Number(selectedApp?.apiId || row.extra.api_id || savedCfg.apiId || config.telegramApiId || 0);
+    const apiHash = String(selectedApp?.apiHash || row.extra.api_hash || savedCfg.apiHash || config.telegramApiHash || '');
+    if (!apiId || !apiHash) { const err = new Error('API ID/Hash missing. Is account ke liye API app select karein ya env API credentials set karein.'); err.status = 400; throw err; }
+    s.phase = 'connecting'; s.last_error = null; emit(s);
+    if (s.client) { try { await safeDisconnect(s.client); } catch {} }
+    const client = makeClient(apiId, apiHash, saved.session);
+    try {
+      return await connectClient(cid, client, row);
+    } catch (e) {
+      const msg = String(e?.message || e);
+      s.client = null;
+      s.phase = 'disconnected';
+      s.last_error = msg;
+      s.authFailed = PERMANENT_AUTH_RE.test(msg);
+      s.retryCount += 1;
+      s.nextRetryAt = Date.now() + Math.min(RETRY_MAX_MS, RETRY_BASE_MS * Math.pow(2, Math.min(4, s.retryCount - 1)));
+      emit(s);
+      throw e;
+    }
+  })();
+  s.connectPromise = run;
+  try { return await run; }
+  finally { s.connectPromise = null; }
+}
+
+async function mapLimit(items, limit, worker) {
+  const out = [];
+  let cursor = 0;
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (cursor < items.length) {
+      const idx = cursor++;
+      try { out[idx] = await worker(items[idx]); }
+      catch (e) { out[idx] = { error: e }; }
+    }
+  });
+  await Promise.all(runners);
+  return out;
 }
 
 async function autoStart() {
-  for (const row of listTgConnections()) {
-    if (!row.enabled || !hasSession(row.id)) continue;
+  const rows = listTgConnections().filter((r) => r.enabled && hasSession(r.id));
+  // Parallel (capped) so 13 accounts connect in seconds instead of minutes.
+  await mapLimit(rows, MAX_PARALLEL_CONNECT, async (row) => {
     try { await connectSaved(row.id); }
-    catch (e) { console.warn(`[telegram-user] auto-connect failed ${row.id}: ${e.message}`); const s=getSessionState(row.id); s.phase='disconnected'; s.last_error=e.message; emit(s); }
-  }
+    catch (e) { console.warn(`[telegram-user] auto-connect failed ${row.id}: ${e.message}`); }
+  });
+  startReconnectWatchdog();
+}
+
+// Keeps accounts alive after deploys, network drops and temporary Telegram
+// floods. Disconnected sessions are retried automatically with backoff; only
+// revoked/invalid sessions are left for the user to log in again.
+let watchdogTimer = null;
+function startReconnectWatchdog() {
+  if (watchdogTimer) return;
+  watchdogTimer = setInterval(() => {
+    try {
+      const eligible = listTgConnections().filter((row) => {
+        if (!row.enabled || !hasSession(row.id)) return false;
+        const s = getSessionState(row.id);
+        if (!s || s.authFailed || s.connectPromise) return false;
+        if (['connecting', 'code_sent', 'qr_waiting', 'password_needed'].includes(s.phase)) return false;
+        if (s.phase === 'open' && s.client?.connected) return false;
+        if (Date.now() < (s.nextRetryAt || 0)) return false;
+        return true;
+      });
+      for (const row of eligible) {
+        const s = getSessionState(row.id);
+        s.nextRetryAt = Date.now() + RETRY_BASE_MS * Math.min(6, s.retryCount + 1);
+      }
+      mapLimit(eligible, MAX_PARALLEL_CONNECT, async (row) => {
+        const s = getSessionState(row.id);
+        if (s.phase === 'open') { s.phase = 'disconnected'; emit(s); }
+        try { await connectSaved(row.id); }
+        catch (e) { console.warn(`[telegram-user] reconnect failed ${row.id}: ${e.message}`); }
+      }).catch(() => {});
+    } catch (e) { console.warn('[telegram-user] watchdog error:', e.message); }
+  }, WATCHDOG_CHECK_MS);
+  if (watchdogTimer.unref) watchdogTimer.unref();
 }
 
 async function logout(id) {
@@ -860,7 +949,7 @@ async function logout(id) {
     try { await s.client.invoke(new Api.auth.LogOut()); } catch {}
     await safeDisconnect(s.client);
   }
-  if (s) { s.client = null; s.pending = null; s.phase = 'disconnected'; s.me = null; s.last_error = null; emit(s); }
+  if (s) { s.client = null; s.pending = null; s.phase = 'disconnected'; s.me = null; s.last_error = null; s.retryCount = 0; s.authFailed = false; s.nextRetryAt = 0; emit(s); }
   removeAuth(cid);
   return { ok: true };
 }
@@ -975,7 +1064,7 @@ function createAccount(name) {
 // session as the inbox (no second login, no duplicate connection).
 function getClient(id) {
   const s = getSessionState(Number(id));
-  return s && s.phase === 'open' && s.client ? s.client : null;
+  return s && s.phase === 'open' && s.client && s.client.connected !== false ? s.client : null;
 }
 
 module.exports = { CHANNEL, listAccounts, getStatus, listApiApps, createApiApp, deleteApiApp, startLogin, startQrLogin, cancelQrLogin, resendCode, confirmCode, confirmPassword, connectSaved, logout, removeAccount, autoStart, sendText, createAccount, getClient, setAccountApiApp };
