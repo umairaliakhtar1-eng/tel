@@ -53,12 +53,13 @@ export default function Agents() {
 
   const load = useCallback(async () => {
     const { agents: list } = await api.agents();
-    setAgents(list);
+    setAgents(Array.isArray(list) ? list : []);
     if (isOwner) {
       try {
         const r = await api.adminCredits();
-        setCredits(r.admins || []);
-        setCreditTarget((prev) => prev || String((r.admins || [])[0]?.agent_id || ''));
+        const admins = Array.isArray(r.admins) ? r.admins : [];
+        setCredits(admins);
+        setCreditTarget((prev) => prev || String(admins[0]?.agent_id || ''));
       } catch { /* ignore */ }
     }
   }, [isOwner]);

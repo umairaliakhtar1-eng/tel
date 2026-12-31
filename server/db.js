@@ -743,7 +743,7 @@ function listAdminCredits() {
       c.updated_at
     FROM agents a LEFT JOIN admin_credits c ON c.agent_id = a.id
     WHERE a.role = 'admin'
-    ORDER BY a.name`);
+    ORDER BY a.name`).all();
 }
 
 function addAdminCredits(agentId, amount, createdBy = null, reason = '') {
