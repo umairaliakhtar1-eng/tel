@@ -20,6 +20,7 @@ function StatusBadge({ status }) {
 function JobPill({ status }) {
   const map = {
     running: 'bg-sky-100 text-sky-700',
+    paused: 'bg-amber-100 text-amber-700',
     completed: 'bg-emerald-100 text-emerald-700',
     cancelled: 'bg-slate-100 text-slate-600',
     error: 'bg-red-100 text-red-700',
@@ -407,9 +408,9 @@ export default function TgValidator() {
                   <button type="button" onClick={cancel} className="rounded-lg border border-red-200 bg-red-50 px-3 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-100">
                     Cancel
                   </button>
-                ) : job.error + job.pending > 0 ? (
+                ) : job.error + job.pending > 0 || job.valid + job.invalid < job.total ? (
                   <button type="button" onClick={() => resume(job.id)} className="rounded-lg border border-brand bg-brand-soft px-3 py-1.5 text-xs font-semibold text-brand hover:opacity-90">
-                    Resume errors
+                    Resume remaining
                   </button>
                 ) : null}
                 <button type="button" onClick={() => downloadCsv(job.id)} className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50">

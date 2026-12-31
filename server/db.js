@@ -207,6 +207,7 @@ CREATE TABLE IF NOT EXISTS tg_validator_jobs (
   account_names TEXT NOT NULL DEFAULT '[]',
   delay_ms INTEGER NOT NULL DEFAULT 800,
   default_country_code TEXT NOT NULL DEFAULT '',
+  input_text TEXT NOT NULL DEFAULT '',
   total INTEGER NOT NULL DEFAULT 0,
   valid INTEGER NOT NULL DEFAULT 0,
   invalid INTEGER NOT NULL DEFAULT 0,
@@ -370,6 +371,12 @@ if (!tgJobCols.includes('created_by')) {
 const tgCampCols = db.prepare('PRAGMA table_info(tg_user_bulk_campaigns)').all().map((c) => c.name);
 if (!tgCampCols.includes('created_by')) {
   db.exec('ALTER TABLE tg_user_bulk_campaigns ADD COLUMN created_by INTEGER');
+}
+// Validator jobs keep the original input so a cancelled / interrupted run can
+// resume the remaining entries instead of stopping midway through the file.
+const validatorJobCols = db.prepare('PRAGMA table_info(tg_validator_jobs)').all().map((c) => c.name);
+if (!validatorJobCols.includes('input_text')) {
+  db.exec("ALTER TABLE tg_validator_jobs ADD COLUMN input_text TEXT NOT NULL DEFAULT ''");
 }
 // "Edit" feature: Meta cannot change an already-sent message, so the
 // corrected text becomes a new message and the old one is marked here

@@ -93,6 +93,13 @@ function parseInput(input, defaultCountryCode) {
   return items;
 }
 
+function keyOf(entry) {
+  if (!entry) return '';
+  if (entry.kind === 'phone') return `p:${entry.number}`;
+  if (entry.kind === 'username') return `u:${String(entry.username || '').toLowerCase()}`;
+  return `bad:${entry.input}`;
+}
+
 // -------------------------------------------------------------- user details
 function lastSeenOf(user) {
   const st = user && user.status;
@@ -261,6 +268,10 @@ const activeJobs = new Map(); // jobId -> { cancel_requested }
 const accountCooldown = new Map(); // connection_id -> epoch ms
 
 function persistStats(job) {
+  // A startup restore may have parked this job as 'paused' while an old
+  // in-flight run was finishing its last await — don't overwrite that status.
+  const row = db.db.prepare('SELECT status FROM tg_validator_jobs WHERE id = ?').get(job.id);
+  if (row?.status === 'paused' && job.status !== 'running') return;
   db.db.prepare(`UPDATE tg_validator_jobs
     SET status = ?, valid = ?, invalid = ?, error = ?, pending = ?, last_error = ?, finished_at = ?
     WHERE id = ?`).run(
@@ -426,7 +437,8 @@ async function runJob(job, items) {
 }
 
 function startValidation(body = {}, createdBy = null) {
-  const items = parseInput(body.input ?? body.numbers ?? '', body.default_country_code);
+  const rawInput = String(body.input ?? body.numbers ?? '');
+  const items = parseInput(rawInput, body.default_country_code);
   if (!items.length) {
     const err = new Error('Koi valid number ya @username dalein.');
     err.status = 400;
@@ -475,10 +487,10 @@ function startValidation(body = {}, createdBy = null) {
     finished_at: null,
   };
   db.db.prepare(`INSERT INTO tg_validator_jobs
-    (id, status, account_ids, account_names, delay_ms, default_country_code, total, valid, invalid,
-     error, pending, created_by, created_at, started_at)
-    VALUES (@id, @status, @account_ids, @account_names, @delay_ms, @default_country_code, @total,
-     @valid, @invalid, @error, @pending, @created_by, @created_at, @started_at)`)
+    (id, status, account_ids, account_names, delay_ms, default_country_code, input_text, total, valid,
+     invalid, error, pending, created_by, created_at, started_at)
+    VALUES (@id, @status, @account_ids, @account_names, @delay_ms, @default_country_code, @input_text,
+     @total, @valid, @invalid, @error, @pending, @created_by, @created_at, @started_at)`)
     .run({
       id: job.id,
       status: job.status,
@@ -486,6 +498,7 @@ function startValidation(body = {}, createdBy = null) {
       account_names: JSON.stringify(job.account_names),
       delay_ms: job.delay_ms,
       default_country_code: job.default_country_code,
+      input_text: rawInput,
       total: job.total,
       valid: job.valid,
       invalid: job.invalid,
@@ -514,8 +527,8 @@ function startValidation(body = {}, createdBy = null) {
   return jobFromRow(db.db.prepare('SELECT * FROM tg_validator_jobs WHERE id = ?').get(id), true);
 }
 
-// Re-run only error/pending entries of an existing job (e.g. after a flood or
-// server restart stopped it midway). Valid/invalid results are kept as-is.
+// Continue an interrupted/cancelled job: keep valid/invalid results, retry
+// error rows, and check every remaining entry from the original input file.
 function resumeJob(id) {
   const key = String(id);
   const row = db.db.prepare('SELECT * FROM tg_validator_jobs WHERE id = ?').get(key);
@@ -523,13 +536,23 @@ function resumeJob(id) {
   if (activeJobs.has(key) || row.status === 'running') return getJob(key);
 
   const all = db.db.prepare('SELECT * FROM tg_validator_results WHERE job_id = ? ORDER BY seq').all(key);
-  const redoRows = all.filter((r) => r.status === 'error' || r.status === 'pending');
-  if (!redoRows.length) return getJob(key);
-  const entries = redoRows.map((r) => parseInput(r.input, row.default_country_code)[0]).filter(Boolean);
-  if (!entries.length) return getJob(key);
+  const kept = all.filter((r) => r.status === 'valid' || r.status === 'invalid');
+  const doneKeys = new Set(kept.map((r) => keyOf(parseInput(r.input, row.default_country_code)[0])));
+  const entriesFromInput = row.input_text
+    ? parseInput(row.input_text, row.default_country_code)
+    : all.map((r) => parseInput(r.input, row.default_country_code)[0]).filter(Boolean);
+  const entries = entriesFromInput.filter((e) => !doneKeys.has(keyOf(e)));
+
+  if (!entries.length) {
+    db.db.prepare("DELETE FROM tg_validator_results WHERE job_id = ? AND status IN ('error', 'pending')").run(key);
+    db.db.prepare("UPDATE tg_validator_jobs SET status = 'completed', pending = 0, error = 0, finished_at = ? WHERE id = ?")
+      .run(nowSec(), key);
+    dbSnapshot.requestSnapshot();
+    emit({ job_id: key, done: true });
+    return getJob(key);
+  }
 
   db.db.prepare("DELETE FROM tg_validator_results WHERE job_id = ? AND status IN ('error', 'pending')").run(key);
-  const kept = all.filter((r) => r.status === 'valid' || r.status === 'invalid');
   const job = {
     id: key,
     status: 'running',
@@ -547,11 +570,12 @@ function resumeJob(id) {
     created_at: row.created_at,
     started_at: nowSec(),
     finished_at: null,
-    seq_offset: all.reduce((max, r) => Math.max(max, Number(r.seq) || 0), 0),
+    seq_offset: kept.reduce((max, r) => Math.max(max, Number(r.seq) || 0), 0),
   };
   persistStats(job);
   activeJobs.set(key, { cancel_requested: false });
-  console.log(`[tg-validator] resume ${key} (${entries.length} entries)`);
+  console.log(`[tg-validator] resume ${key} (${entries.length} remaining / ${job.total} total)`);
+  emit({ job_id: key, activity: `Resume: ${entries.length} entries baqi hain…` });
   setImmediate(() => {
     runJob(job, entries).catch((e) => {
       console.warn(`[tg-validator] resume ${key} fatal:`, e.message);
@@ -586,9 +610,33 @@ function deleteJob(id) {
   return r.changes > 0;
 }
 
+// A deploy / server restart must NOT cancel a running validation and leave the
+// file half done. Park it as paused and automatically continue once the MTProto
+// accounts have reconnected.
 function restoreOnStartup() {
-  db.db.prepare("UPDATE tg_validator_jobs SET status = 'cancelled', finished_at = ? WHERE status = 'running'")
-    .run(nowSec());
+  const r = db.db.prepare("UPDATE tg_validator_jobs SET status = 'paused', last_error = ? WHERE status = 'running'")
+    .run('Server restart — validation auto-resume hogi…');
+  if (!r.changes) return;
+  console.log(`[tg-validator] ${r.changes} running job(s) paused for auto-resume`);
+  dbSnapshot.requestSnapshot();
+
+  let tries = 0;
+  const timer = setInterval(() => {
+    tries += 1;
+    const connected = tgUser.listAccounts().some((a) => a.connected);
+    if (!connected && tries < 90) return;
+    clearInterval(timer);
+    if (!connected) {
+      console.warn('[tg-validator] auto-resume skipped: no connected Telegram accounts');
+      return;
+    }
+    const rows = db.db.prepare("SELECT id FROM tg_validator_jobs WHERE status = 'paused' ORDER BY created_at").all();
+    for (const row of rows) {
+      try { resumeJob(row.id); }
+      catch (e) { console.warn(`[tg-validator] auto-resume ${row.id} failed:`, e.message); }
+    }
+  }, 1000);
+  if (timer.unref) timer.unref();
 }
 
 module.exports = {
