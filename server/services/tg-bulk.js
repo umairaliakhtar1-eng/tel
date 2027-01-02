@@ -38,6 +38,11 @@ const PEER_FLOOD_MAX_COOLDOWN_SEC = envInt('TG_BULK_PEER_FLOOD_MAX_COOLDOWN_MINU
 // Retryable Telegram throttling (PEER_FLOOD, FLOOD_WAIT, spam warnings).
 // A recipient blocking us is NOT retryable — that stays a permanent failure.
 const SPAM_ERROR_RE = /flood|spam|ban|restrict|too many|rate.?limit|cooldown/i;
+
+function isFrozenMethodError(err) {
+  const msg = String(err?.message || err || '');
+  return /FROZEN_METHOD_INVALID/i.test(msg) || Number(err?.code) === 420 && /method/i.test(msg);
+}
 const MAX_MESSAGE_CHARS = 4096;
 const MAX_CAPTION_CHARS = 1024;
 const ALLOWED_MEDIA_TYPES = ['image', 'video', 'audio', 'document'];
@@ -293,15 +298,45 @@ async function getPeer(client, phoneDigits, name) {
   }
   if (cache.map.has(phoneDigits)) return cache.map.get(phoneDigits);
 
+  // Prefer ResolvePhone: checks a number without importing it into contacts.
+  // Some accounts hit FROZEN_METHOD_INVALID on contacts.ImportContacts.
+  try {
+    const resolved = await client.invoke(new Api.contacts.ResolvePhone({ phone: `+${phoneDigits}` }));
+    const user = (resolved.users || []).find((u) => u && u.className === 'User' && u.phone && digitsOnly(u.phone) === phoneDigits)
+      || (resolved.users || []).find((u) => u && u.className === 'User');
+    if (user && !(user instanceof Api.UserEmpty)) {
+      cache.map.set(phoneDigits, user);
+      return user;
+    }
+  } catch (e) {
+    const msg = String(e?.message || e || '');
+    if (/PHONE_NOT_OCCUPIED|No user has .* as phone|not registered/i.test(msg)) {
+      const err = new Error('Ye number Telegram par registered nahi hai');
+      err.status = 400;
+      err.notRegistered = true;
+      throw err;
+    }
+    // Frozen/restricted method on this account: don't fall back to another
+    // contacts method (ImportContacts is often frozen too). Let caller rotate.
+    if (isFrozenMethodError(e)) throw e;
+    // Method-restricted or transient: fall back to ImportContacts below.
+  }
+
   const clientId = BigInt(Math.floor(Math.random() * 2000000000) + 1000);
-  const imported = await client.invoke(new Api.contacts.ImportContacts({
-    contacts: [new Api.InputPhoneContact({
-      clientId,
-      phone: phoneDigits,
-      firstName: String(name || '').trim().slice(0, 40) || 'Contact',
-      lastName: '',
-    })],
-  }));
+  let imported;
+  try {
+    imported = await client.invoke(new Api.contacts.ImportContacts({
+      contacts: [new Api.InputPhoneContact({
+        clientId,
+        phone: phoneDigits,
+        firstName: String(name || '').trim().slice(0, 40) || 'Contact',
+        lastName: '',
+      })],
+    }));
+  } catch (e) {
+    if (isFrozenMethodError(e)) throw e;
+    throw e;
+  }
   const byClientId = new Map((imported.imported || []).map((entry) => [Number(entry.clientId), Number(entry.userId)]));
   const uid = byClientId.get(Number(clientId));
   let user = (imported.users || []).find((u) => uid && Number(u.id) === uid);
@@ -312,6 +347,7 @@ async function getPeer(client, phoneDigits, name) {
   }
   const err = new Error('Ye number Telegram par registered nahi hai');
   err.status = 400;
+  err.notRegistered = true;
   throw err;
 }
 
@@ -470,7 +506,8 @@ function handleSendError(job, item, name, err) {
   const message = String(err?.message || err || 'Unknown error').slice(0, 300);
   const wait = floodWaitSeconds(err);
   const peerFlood = /PEER_FLOOD/i.test(message);
-  const throttle = wait > 0 || SPAM_ERROR_RE.test(message);
+  const frozen = isFrozenMethodError(err);
+  const throttle = frozen || wait > 0 || SPAM_ERROR_RE.test(message);
 
   if (throttle) {
     item.status = 'pending';

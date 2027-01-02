@@ -120,8 +120,8 @@ function fullNameOf(user) {
   return [user.firstName, user.lastName].filter(Boolean).join(' ').trim();
 }
 
-const NOT_REGISTERED_RE = /registered nahi|not registered|USERNAME_NOT_OCCUPIED|USERNAME_INVALID|USER_NOT_FOUND|PEER_ID_INVALID/i;
-const FLOOD_RE = /FLOOD_WAIT|A wait of \d+ seconds|PEER_FLOOD|spam|too many requests|rate.?limit/i;
+const NOT_REGISTERED_RE = /registered nahi|not registered|USERNAME_NOT_OCCUPIED|USERNAME_INVALID|USER_NOT_FOUND|PEER_ID_INVALID|PHONE_NOT_OCCUPIED/i;
+const FLOOD_RE = /FLOOD_WAIT|A wait of \d+ seconds|PEER_FLOOD|FROZEN_METHOD_INVALID|spam|too many requests|rate.?limit/i;
 
 async function refreshFullUser(client, user) {
   if (!user || !user.accessHash) return { user, bio: '' };
